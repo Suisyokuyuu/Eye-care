@@ -85,6 +85,6 @@ Notion 同步每日总时长、所有分类的时长、休息次数，以及按�
 
 本地使用 Windows x64 和 Python 3.14，运行 `scripts\dev\install_deps.bat` 安装依赖，再运行 `python main.py`。
 
-双击根目录的 `menu.bat` 可在本地制作 Windows ZIP 和源码更新包。发布时在 GitHub Releases 手动上传附件。完整流程见[开发与发布说明](docs/development.md)。
+双击根目录的 `menu.bat`，选 **1 制作 Windows ZIP** 在本地生成安装包，或选 **2 一键发布源码更新到 GitHub** 发布应用内更新。完整流程见[开发与发布说明](docs/development.md)。
 
 许可证：[MIT](LICENSE)。

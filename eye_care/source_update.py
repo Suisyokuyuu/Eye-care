@@ -141,8 +141,10 @@ class SourceUpdateService(UpdateService):
         try:
             data = self._request_json(API + "/latest", self.timeout_s)
             tag = str(data.get("tag_name", ""))
-            if tag == "latest" or data.get("prerelease") or data.get("draft"):
-                return self._remember(base, now)
+            if tag == "latest":
+                raise UpdateError("GitHub 最新 Release 使用固定 latest 标签。源码更新需要 v版本号 标签。")
+            if data.get("prerelease") or data.get("draft"):
+                raise UpdateError("GitHub 还没有可用于源码更新的公开稳定版。")
             version = tag.removeprefix("v")
             if tag != "v" + version or not VERSION.fullmatch(version):
                 raise UpdateError("未识别的正式发布版本")
@@ -154,7 +156,7 @@ class SourceUpdateService(UpdateService):
             return self._remember(base, now)
         except HTTPError as exc:
             if exc.code == 404:
-                return self._remember(base, now)
+                return {**base, "ok": False, "error": "GitHub 尚未公开稳定版 Release。"}
             return {**base, "ok": False, "error": f"GitHub 返回 HTTP {exc.code}"}
         except (OSError, ValueError, UpdateError) as exc:
             return {**base, "ok": False, "error": str(exc)[:200]}

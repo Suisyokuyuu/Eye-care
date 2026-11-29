@@ -8,15 +8,19 @@
 
    打包窗口会显示每个阶段以及依赖下载的字节进度。PyPI 依赖优先从阿里云镜像下载，失败后尝试官方地址，下载完成后按锁定的 SHA-256 校验。
 
-2. 选 **2 制作源码更新包**，将源码 ZIP 写到 `dist/source-releases/`。
+也可以直接运行 `menu.bat package 1.4.1`。手动制作源码更新包时，运行 `menu.bat source 1.4.1`，将源码 ZIP 写到 `dist/source-releases/`。
 
-也可以直接运行 `menu.bat package 1.4.1` 或 `menu.bat source 1.4.1`。
+## 一键发布源码更新
+
+先提交并推送要发布的代码。运行 `menu.bat`，选 **2 一键发布源码更新到 GitHub**，输入要发布的源码版本。菜单会把对应提交交给 GitHub Actions，后台会构建并验证源码更新包，再发布到 `v版本号` 的稳定版 Release。终端会显示该次任务的链接和进度。
+
+首次使用要将 `.github/workflows/source-release.yml` 推送到 GitHub 仓库，并在发布用的终端登录 GitHub CLI。命令行入口是 `menu.bat publish 1.4.1`。
 
 ## 手动发布
 
 在 GitHub Releases 手动创建 `v版本号` 的稳定版并上传源码 ZIP。需要提供完整安装包时，可在同一个 Release 上传 Windows ZIP 和校验文件。
 
-更新 Python 或依赖时，在 `scripts/release/runtime-lock.json` 同步官方文件地址、版本和 SHA-256。运行库目录结构变化时递增 `layout`。运行 `python -m scripts.release.portable_release runtime` 制作运行库 ZIP，再手动上传到标签为 `runtime-运行库编号` 的预发布。
+更新 Python 或依赖时，在 `scripts/release/runtime-lock.json` 同步官方文件地址、版本和 SHA-256。运行库目录结构变化时递增 `layout`。一键发布会按需要发布匹配的便携运行库。手动发布也可运行 `python -m scripts.release.portable_release runtime` 制作运行库 ZIP，再上传到标签为 `runtime-运行库编号` 的预发布。
 
 ## 从旧版转移数据
 
