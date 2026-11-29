@@ -1,4 +1,4 @@
-"""Unified Chinese menu for Windows development and releases."""
+"""Chinese menu for local Windows builds and version management."""
 from __future__ import annotations
 
 import argparse
@@ -12,7 +12,7 @@ import uuid
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from scripts.release import publish_source, sync_version
+from scripts.release import sync_version
 from scripts.release.portable_release import build_source, build_windows
 
 DIST_DIR = PROJECT_ROOT / "dist"
@@ -55,33 +55,26 @@ def interactive():
     while True:
         if sys.stdin.isatty() and sys.stdout.isatty():
             os.system("cls" if os.name == "nt" else "clear")
-        print(f"EyE Care · 版本与发布    当前源码版本 {sync_version.read_app_version()}\n")
-        print("1  生成 Windows 程序文件夹")
+        print(f"EyE Care · 本地打包    当前源码版本 {sync_version.read_app_version()}\n")
+        print("1  制作 Windows ZIP")
         print("2  制作源码更新包")
-        print("3  发布稳定版到 GitHub")
-        print("4  修改本地版本号")
-        print("5  清理构建产物")
+        print("3  修改本地版本号")
+        print("4  清理构建产物")
         print("0  退出")
         try:
             choice = input("\n选择：").strip()
             if choice == "0":
                 return
-            if choice in ("1", "2", "3"):
+            if choice in ("1", "2"):
                 current = sync_version.read_app_version()
-                if choice == "3":
-                    print("读取 GitHub 最新稳定版本…", flush=True)
-                default = publish_source.suggested_version(current) if choice == "3" else current
-                version = input(f"版本号（回车使用 {default}）：").strip() or default
-                publish_source.check_version(version)
+                version = input(f"版本号（回车使用 {current}）：").strip() or current
                 if choice == "1":
                     build_windows(version)
-                elif choice == "2":
-                    print(build_source(version))
                 else:
-                    publish_source.publish(version)
-            elif choice == "4":
+                    print(build_source(version))
+            elif choice == "3":
                 change_version(input("新版本号（回车取消）：").strip())
-            elif choice == "5":
+            elif choice == "4":
                 clean_builds()
             else:
                 print("请输入菜单中的数字。")
@@ -97,8 +90,8 @@ def interactive():
 
 
 def main():
-    parser = argparse.ArgumentParser(description="EyE Care 版本与发布")
-    parser.add_argument("action", nargs="?", choices=("package", "bridge", "source", "publish", "version", "status", "help"))
+    parser = argparse.ArgumentParser(description="EyE Care 本地打包和版本管理")
+    parser.add_argument("action", nargs="?", choices=("package", "bridge", "source", "version", "status", "help"))
     parser.add_argument("version", nargs="?")
     args = parser.parse_args()
     if not args.action:
@@ -111,15 +104,11 @@ def main():
     if args.action == "version":
         change_version(args.version)
         return
-    current = sync_version.read_app_version()
-    version = args.version or (publish_source.suggested_version(current) if args.action == "publish" else current)
-    publish_source.check_version(version)
+    version = args.version or sync_version.read_app_version()
     if args.action in ("package", "bridge"):
         build_windows(version)
-    elif args.action == "source":
-        print(build_source(version))
     else:
-        publish_source.publish(version)
+        print(build_source(version))
 
 
 if __name__ == "__main__":

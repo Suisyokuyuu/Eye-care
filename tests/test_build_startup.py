@@ -80,10 +80,9 @@ class BuildDownloadTests(unittest.TestCase):
 
 
 class BuildStartupTests(unittest.TestCase):
-    def test_windows_build_only_outputs_versioned_application_folders(self):
+    def test_windows_build_outputs_zip_and_checksum_with_or_without_runtime_cache(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            output = root / "outputs"
             dist = root / "dist"
             runtime_archives = dist / "source-releases"
             runtime = "a" * 16
@@ -103,7 +102,6 @@ class BuildStartupTests(unittest.TestCase):
             with (
                 patch.object(portable_release, "DIST", dist),
                 patch.object(portable_release, "OUT", runtime_archives),
-                patch.object(portable_release, "WINDOWS_OUTPUT", output),
                 patch.object(portable_release, "fingerprint", return_value=runtime),
                 patch.object(portable_release, "collect_source", side_effect=collect),
                 patch.object(portable_release, "_install_runtime", side_effect=install) as install_runtime,
@@ -112,24 +110,24 @@ class BuildStartupTests(unittest.TestCase):
                 patch.dict(os.environ, {"WINDIR": str(root / "Windows")}),
                 redirect_stdout(io.StringIO()),
             ):
-                first = build_windows("1.4.1")
-                self.assertEqual(list(dist.iterdir()), [])
+                result = build_windows("1.4.1")
+                checksum = result.with_name(result.name + ".sha256")
+                self.assertEqual(set(dist.iterdir()), {result, checksum})
+                with zipfile.ZipFile(result) as bundle:
+                    self.assertEqual(bundle.read(f"EyE Care/runtime/{runtime}/pythonw.exe"), b"assembled runtime")
                 runtime_archives.mkdir()
                 archive = runtime_archives / portable_release.runtime_name(runtime)
                 with zipfile.ZipFile(archive, "w") as bundle:
                     bundle.writestr("pythonw.exe", b"cached runtime")
-                second = build_windows("1.4.1")
+                self.assertEqual(build_windows("1.4.1"), result)
 
-            self.assertEqual(first, output / "EyE-Care-1.4.1-Windows-x64")
-            self.assertEqual(second, output / "EyE-Care-1.4.1-Windows-x64-2")
-            self.assertEqual(set(output.iterdir()), {first, second})
-            self.assertEqual(list(dist.rglob("*.zip")), [archive])
-            self.assertEqual(list(root.rglob("*.sha256")), [])
-            for folder in (first, second):
-                self.assertTrue((folder / "EyE Care.exe").is_file())
-                self.assertTrue((folder / "update-manifest.json").is_file())
-            self.assertEqual((first / "runtime" / runtime / "pythonw.exe").read_bytes(), b"assembled runtime")
-            self.assertEqual((second / "runtime" / runtime / "pythonw.exe").read_bytes(), b"cached runtime")
+            self.assertEqual(result, dist / "EyE-Care-1.4.1-Windows-x64.zip")
+            self.assertEqual(set(dist.iterdir()), {result, checksum, runtime_archives})
+            self.assertEqual(set(dist.rglob("*.zip")), {archive, result})
+            with zipfile.ZipFile(result) as bundle:
+                self.assertIn("EyE Care/EyE Care.exe", bundle.namelist())
+                self.assertIn("EyE Care/update-manifest.json", bundle.namelist())
+                self.assertEqual(bundle.read(f"EyE Care/runtime/{runtime}/pythonw.exe"), b"cached runtime")
             install_runtime.assert_called_once()
             self.assertEqual(verify_startup.call_count, 2)
 

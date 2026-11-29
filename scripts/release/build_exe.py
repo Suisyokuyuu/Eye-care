@@ -1,4 +1,4 @@
-"""Compatibility entry point for building the Windows application folder."""
+"""Compatibility entry point for building the Windows ZIP."""
 from pathlib import Path
 import sys
 

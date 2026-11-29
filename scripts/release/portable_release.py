@@ -18,13 +18,13 @@ sys.path.insert(0, str(ROOT))
 from eye_care.portable import VERSION
 from eye_care.source_update import REPO, runtime_name, source_name, source_file, tree_manifest
 from eye_care.version import APP_VERSION
-from scripts.release.package_release import package_name, write_manifest
+from scripts.release.package_release import create_archive
+from scripts.release.verify_release import verify_archive
 from scripts.release.check_packaged_startup import verify_startup
 from scripts.release.sync_version import replace_app_version
 
 DIST = ROOT / "dist"
 OUT = DIST / "source-releases"
-WINDOWS_OUTPUT = ROOT / "outputs"
 LOCK = Path(__file__).with_name("runtime-lock.json")
 PYPI_FILES = "https://files.pythonhosted.org/packages/"
 ALIYUN_PYPI_FILES = "https://mirrors.aliyun.com/pypi/packages/"
@@ -251,27 +251,17 @@ def build_windows(version):
                         "/win32icon:"+str(folder/"docs/picture/icon.ico"), "/out:"+str(exe),
                         str(Path(__file__).with_name("Launcher.cs"))], check=True)
         shutil.copy2(exe, folder / "EyE Care Updater.exe")
-        print("[4/6] 生成程序文件清单…", flush=True)
-        write_manifest(folder, version)
+        print("[4/6] 生成完整 Windows ZIP 和校验文件…", flush=True)
+        archive, checksum = create_archive(folder, work, version)
         print("[5/6] 验证程序能否启动…", flush=True)
+        verify_archive(archive)
         verify_startup(folder)
-        print("[6/6] 保存 Windows 程序文件夹…", flush=True)
-        WINDOWS_OUTPUT.mkdir(parents=True, exist_ok=True)
-        name = Path(package_name(version)).stem
-        index = 1
-        while True:
-            install_dir = WINDOWS_OUTPUT / (name if index == 1 else f"{name}-{index}")
-            if not os.path.lexists(install_dir):
-                try:
-                    folder.rename(install_dir)
-                except FileExistsError:
-                    pass
-                else:
-                    break
-            index += 1
-    print(f"Windows 程序文件夹：{install_dir}")
-    print(f"启动入口：{install_dir / exe.name}")
-    return install_dir
+        print("[6/6] 保存 ZIP 和校验文件…", flush=True)
+        os.replace(archive, DIST / archive.name)
+        os.replace(checksum, DIST / checksum.name)
+    print(f"Windows ZIP：{DIST / archive.name}", flush=True)
+    print(f"SHA-256：{DIST / checksum.name}", flush=True)
+    return DIST / archive.name
 
 
 def main():
