@@ -63,6 +63,7 @@ class QmlNotifyOverlay:
     def show_notify(self, *, message: str, auto_hide_s: int = 20) -> None:
         """显示浮层并渐入；auto_hide_s 秒后若未操作则自动以 dismiss 隐藏。"""
         self._visibility_generation += 1
+        generation = self._visibility_generation
         try:
             self._place_on_screen(self._target_screen())
         except Exception:
@@ -77,7 +78,7 @@ class QmlNotifyOverlay:
         self._raise_topmost()
         # 下一拍再置 true，触发淡入动画
         from PySide6.QtCore import QTimer
-        QTimer.singleShot(0, lambda: self._win.setProperty("cardVisible", True))
+        QTimer.singleShot(0, lambda: self._show_if_current(generation))
         secs = max(0, min(600, int(20 if auto_hide_s is None else auto_hide_s)))
         if secs > 0:
             self._hide_timer.start(secs * 1000)
@@ -113,6 +114,10 @@ class QmlNotifyOverlay:
     def _on_auto_hide(self) -> None:
         self._log.info("qml.notify.auto_hide_fire")
         self._handle_action("dismiss")
+
+    def _show_if_current(self, generation: int) -> None:
+        if generation == self._visibility_generation:
+            self._win.setProperty("cardVisible", True)
 
     def _hide_if_current(self, generation: int) -> None:
         if generation == self._visibility_generation:

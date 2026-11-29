@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from eye_care.controller.app_controller import AppController, ControllerState
-from eye_care.notify.notification_manager import NotificationManager
+from eye_care.notify.notification_manager import NOTIFY_RETRY_S, NotificationManager
 from eye_care.qt_quick.notify_overlay import QmlNotifyOverlay
 
 
@@ -78,10 +78,10 @@ class RestPromptAcknowledgementTests(unittest.TestCase):
         manager.on_snapshot(first_extra)
         self.assertEqual(len(posted), 1)
 
-        first_key = posted[0][1]
+        dispatched_extra, first_key = posted[0]
         controller.dismiss_rest_prompt()
         manager.on_notify_complete(
-            first_key, True, first_extra, mark_notified=False
+            first_key, True, dispatched_extra, mark_notified=False
         )
 
         controller._cont_work_s += 60
@@ -102,6 +102,105 @@ class RestPromptAcknowledgementTests(unittest.TestCase):
         overlay._on_auto_hide()
 
         self.assertEqual(actions, ["dismiss"])
+
+    def test_dispatch_exception_retries_after_backoff(self) -> None:
+        posted: list[tuple[dict, tuple]] = []
+
+        def dispatch(extra, prompt_key):
+            posted.append((extra, prompt_key))
+            if len(posted) == 1:
+                raise RuntimeError("dispatch failed")
+
+        manager = NotificationManager(dispatcher=SimpleNamespace(post_notify_show=dispatch))
+        snapshot = _controller()._get_runtime_extra()
+        with patch("eye_care.notify.notification_manager.time.monotonic", return_value=100.0) as now:
+            with self.assertLogs("eye_care.notify.notification_manager", level="ERROR"):
+                manager.on_snapshot(snapshot)
+            now.return_value += NOTIFY_RETRY_S - 1
+            manager.on_snapshot(snapshot)
+            self.assertEqual(len(posted), 1)
+            now.return_value += 1
+            manager.on_snapshot(snapshot)
+
+            self.assertEqual(len(posted), 2)
+            extra, prompt_key = posted[1]
+            self.assertTrue(manager.begin_notify(prompt_key, extra))
+
+    def test_late_delivery_does_not_claim_or_cancel_a_retried_prompt(self) -> None:
+        posted: list[tuple[dict, tuple]] = []
+        manager = NotificationManager(
+            dispatcher=SimpleNamespace(post_notify_show=lambda extra, key: posted.append((extra, key)))
+        )
+        snapshot = _controller()._get_runtime_extra()
+        with patch("eye_care.notify.notification_manager.time.monotonic", return_value=100.0) as now:
+            manager.on_snapshot(snapshot)
+            now.return_value += 10
+            manager.on_snapshot(snapshot)
+            self.assertEqual(len(posted), 2)
+            old_extra, key = posted[0]
+            new_extra, new_key = posted[1]
+            self.assertEqual(new_key, key)
+            self.assertFalse(manager.begin_notify(key, old_extra))
+            manager.on_notify_complete(key, None, old_extra)
+            self.assertTrue(manager.begin_notify(key, new_extra))
+
+    def test_presented_prompt_remains_single_until_dismiss_or_cancel(self) -> None:
+        posted: list[tuple[dict, tuple]] = []
+        manager = NotificationManager(
+            dispatcher=SimpleNamespace(post_notify_show=lambda extra, key: posted.append((extra, key)))
+        )
+        snapshot = _controller()._get_runtime_extra()
+        with patch("eye_care.notify.notification_manager.time.monotonic", return_value=100.0) as now:
+            manager.on_snapshot(snapshot)
+            extra, key = posted[0]
+            self.assertTrue(manager.begin_notify(key, extra))
+            now.return_value += 60
+            manager.on_snapshot(snapshot)
+            self.assertEqual(len(posted), 1)
+            manager.on_notify_complete(key, None, extra)
+            manager.on_snapshot(snapshot)
+            self.assertEqual(len(posted), 2)
+
+    def test_failed_presentation_retries_without_consuming_rest(self) -> None:
+        controller = _controller()
+        posted: list[tuple[dict, tuple]] = []
+        manager = NotificationManager(
+            dispatcher=SimpleNamespace(post_notify_show=lambda extra, key: posted.append((extra, key))),
+            mark_notified=controller.mark_rest_notified,
+        )
+        with patch("eye_care.notify.notification_manager.time.monotonic", return_value=100.0) as now:
+            manager.on_snapshot(controller._get_runtime_extra())
+            extra, key = posted[0]
+            self.assertTrue(manager.begin_notify(key, extra))
+            manager.on_notify_complete(key, None, extra, retry_delay_s=NOTIFY_RETRY_S)
+            self.assertTrue(_rest_state(controller)["should_prompt"])
+            manager.on_snapshot(controller._get_runtime_extra())
+            self.assertEqual(len(posted), 1)
+            now.return_value += NOTIFY_RETRY_S
+            manager.on_snapshot(controller._get_runtime_extra())
+            self.assertEqual(len(posted), 2)
+
+    def test_current_prompt_requires_the_same_eligible_rest_cycle(self) -> None:
+        controller = _controller()
+        posted: list[tuple[dict, tuple]] = []
+        manager = NotificationManager(
+            dispatcher=SimpleNamespace(post_notify_show=lambda extra, key: posted.append((extra, key)))
+        )
+        manager.on_snapshot(controller._get_runtime_extra())
+        _, key = posted[0]
+        self.assertTrue(manager.is_current_prompt(key, controller._get_runtime_extra()))
+
+        controller.state.session_interactive = False
+        self.assertFalse(manager.is_current_prompt(key, controller._get_runtime_extra()))
+        controller.state.session_interactive = True
+        controller.state.is_dnd = True
+        self.assertFalse(manager.is_current_prompt(key, controller._get_runtime_extra()))
+        controller.state.is_dnd = False
+
+        controller.rest_complete()
+        controller._cont_work_s = controller.cfg.reminder_work_minutes * 60
+        self.assertTrue(_rest_state(controller)["should_prompt"])
+        self.assertFalse(manager.is_current_prompt(key, controller._get_runtime_extra()))
 
     def test_auto_dismiss_waits_a_full_interval_not_one_minute(self) -> None:
         controller = _controller()
@@ -148,7 +247,6 @@ class RestPromptAcknowledgementTests(unittest.TestCase):
         controller.dismiss_rest_prompt()
         controller.state.is_dnd = True
         controller.state.dnd_reason = "auto_fullscreen"
-        controller.state.prev_mode_before_auto_dnd = "normal"
 
         controller._reconcile_auto_dnd(auto_app="", auto_fullscreen=False)
 
@@ -164,7 +262,6 @@ class RestPromptAcknowledgementTests(unittest.TestCase):
         controller = _controller()
         controller.state.is_dnd = True
         controller.state.dnd_reason = "auto_fullscreen"
-        controller.state.prev_mode_before_auto_dnd = "normal"
         self.assertFalse(_rest_state(controller)["should_prompt"])
 
         controller._reconcile_auto_dnd(auto_app="", auto_fullscreen=False)

@@ -1,15 +1,81 @@
 from __future__ import annotations
+import hashlib
+import io
 import json
 import os
 import subprocess
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from scripts.release import portable_release
 from scripts.release.portable_release import build_windows
 from scripts.release.check_packaged_startup import verify_startup
+
+
+class DownloadResponse(io.BytesIO):
+    def __init__(self, data: bytes):
+        super().__init__(data)
+        self.headers = {"Content-Length": str(len(data))}
+
+
+class BuildDownloadTests(unittest.TestCase):
+    data = b"x" * (512 * 1024)
+    file = "dependency-1.0-py3-none-any.whl"
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.cache = self.root / "build" / "portable-downloads"
+        self.item = {
+            "file": self.file,
+            "url": portable_release.PYPI_FILES + "ab/cd/" + self.file,
+            "sha256": hashlib.sha256(self.data).hexdigest(),
+        }
+        root_patch = patch.object(portable_release, "ROOT", self.root)
+        root_patch.start()
+        self.addCleanup(root_patch.stop)
+
+    def test_mirror_download_reports_bytes_and_reuses_verified_cache(self):
+        output = io.StringIO()
+        with (
+            patch.object(portable_release, "urlopen", return_value=DownloadResponse(self.data)) as open_url,
+            redirect_stdout(output),
+        ):
+            self.assertEqual(portable_release.downloaded(self.item).read_bytes(), self.data)
+            self.assertEqual(portable_release.downloaded(self.item).read_bytes(), self.data)
+        open_url.assert_called_once_with(portable_release.ALIYUN_PYPI_FILES + "ab/cd/" + self.file, timeout=30)
+        for status in ("阿里云", "（50%）", "（100%）", "校验 SHA-256", "使用已校验的缓存"):
+            self.assertIn(status, output.getvalue())
+
+    def test_mirror_timeout_or_checksum_error_falls_back_to_official_source(self):
+        for failure in (TimeoutError("timeout"), DownloadResponse(b"wrong data")):
+            with self.subTest(failure=type(failure).__name__):
+                output = io.StringIO()
+                with (
+                    patch.object(portable_release, "urlopen",
+                                 side_effect=[failure, DownloadResponse(self.data)]) as open_url,
+                    redirect_stdout(output),
+                ):
+                    path = portable_release.downloaded(self.item)
+                self.assertEqual(path.read_bytes(), self.data)
+                self.assertEqual(open_url.call_args.args[0], self.item["url"])
+                self.assertIn("改用官方源", output.getvalue())
+                self.assertEqual(list(self.cache.glob("*.download")), [])
+                path.unlink()
+
+    def test_python_embed_uses_its_locked_address(self):
+        item = dict(self.item, file="python-embed.zip", url="https://www.python.org/ftp/python/python-embed.zip")
+        with (
+            patch.object(portable_release, "urlopen", return_value=DownloadResponse(self.data)) as open_url,
+            redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(portable_release.downloaded(item).read_bytes(), self.data)
+        open_url.assert_called_once_with(item["url"], timeout=30)
 
 
 class BuildStartupTests(unittest.TestCase):

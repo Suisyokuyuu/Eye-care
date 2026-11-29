@@ -53,7 +53,7 @@ if defined PY goto :py_ok
 goto :no_python
 
 :py_ok
-%PY% -B -X utf8 "%MENU%" %*
+"%PY%" -B -X utf8 -u "%MENU%" %*
 set "RC=%ERRORLEVEL%"
 if not "%RC%"=="0" goto :failed
 goto :end

@@ -1,6 +1,7 @@
 """Build Windows packages, source updates and the reusable portable runtime."""
 import argparse
 import hashlib
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from urllib.request import urlopen
 import zipfile
 
@@ -24,6 +26,8 @@ from scripts.release.sync_version import replace_app_version
 DIST = ROOT / "dist"
 OUT = DIST / "source-releases"
 LOCK = Path(__file__).with_name("runtime-lock.json")
+PYPI_FILES = "https://files.pythonhosted.org/packages/"
+ALIYUN_PYPI_FILES = "https://mirrors.aliyun.com/pypi/packages/"
 
 
 def fingerprint():
@@ -100,10 +104,35 @@ def collect_source(folder, version, *, public_root=None):
 def build_source(version):
     OUT.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=OUT) as tmp:
+        print(f"收集 {version} 的源码和资源…", flush=True)
         collect_source(Path(tmp), version)
         target = OUT / source_name(version)
+        print(f"压缩源码更新包：{target.name}", flush=True)
         zip_tree(Path(tmp), target)
     return target
+
+
+def _download_file(url, target):
+    with urlopen(url, timeout=30) as response, target.open("wb") as stream:
+        length = response.headers.get("Content-Length", "")
+        total = int(length) if length.isdecimal() else 0
+        received = 0
+        next_report = 0.0
+
+        def report():
+            progress = f"{received / 2**20:.1f} MiB"
+            if total:
+                progress += f" / {total / 2**20:.1f} MiB（{received / total:.0%}）"
+            print(f"  已收到 {progress}", flush=True)
+
+        while chunk := response.read1(256 * 1024):
+            stream.write(chunk)
+            received += len(chunk)
+            now = time.monotonic()
+            if now >= next_report and received != total:
+                report()
+                next_report = now + 2
+        report()
 
 
 def downloaded(item):
@@ -111,15 +140,30 @@ def downloaded(item):
     cache.mkdir(parents=True, exist_ok=True)
     dest = cache / item["file"]
     if dest.is_file() and sha(dest) == item["sha256"]:
+        print(f"使用已校验的缓存：{dest.name}", flush=True)
         return dest
+    upstream = item["url"]
+    sources = [("官方源", upstream)]
+    if upstream.startswith(PYPI_FILES):
+        sources.insert(0, ("阿里云 PyPI", ALIYUN_PYPI_FILES + upstream.removeprefix(PYPI_FILES)))
     with tempfile.NamedTemporaryFile(dir=cache, delete=False, suffix=".download") as f:
         tmp = Path(f.name)
     try:
-        with urlopen(item["url"], timeout=120) as stream, tmp.open("wb") as f:
-            shutil.copyfileobj(stream, f, length=1024*1024)
-        if sha(tmp) != item["sha256"]:
-            raise RuntimeError("官方运行库文件校验失败：" + dest.name)
+        for label, url in sources:
+            print(f"连接{label}，下载 {dest.name}…", flush=True)
+            try:
+                _download_file(url, tmp)
+                print(f"校验 SHA-256：{dest.name}", flush=True)
+                if sha(tmp) != item["sha256"]:
+                    raise ValueError("SHA-256 与项目锁定值不符")
+            except (OSError, HTTPException, ValueError) as exc:
+                if url == upstream:
+                    raise RuntimeError(f"{dest.name} 下载或校验失败（{label}）：{exc}") from exc
+                print(f"{label}下载或校验失败：{exc}。改用官方源。", flush=True)
+            else:
+                break
         os.replace(tmp, dest)
+        print(f"下载完成：{dest.name}", flush=True)
         return dest
     finally:
         tmp.unlink(missing_ok=True)
@@ -133,10 +177,16 @@ def build_runtime():
     target = OUT / runtime_name(fingerprint())
     with tempfile.TemporaryDirectory(dir=OUT) as tmp:
         root = Path(tmp)
+        print("准备便携 Python…", flush=True)
         with zipfile.ZipFile(downloaded(lock["embed"])) as z:
             z.extractall(root)
         libs = root / "Lib/site-packages"
-        wheels = [downloaded(w) for w in lock["wheels"]]
+        wheels = []
+        wheel_count = len(lock["wheels"])
+        for index, item in enumerate(lock["wheels"], 1):
+            print(f"准备依赖 {index}/{wheel_count}：{item['file']}", flush=True)
+            wheels.append(downloaded(item))
+        print("安装已校验的依赖…", flush=True)
         with tempfile.TemporaryDirectory(dir=OUT) as settings:
             requirements = Path(settings) / "requirements.txt"
             lines = []
@@ -153,9 +203,11 @@ def build_runtime():
         pth.write_text(pth.name.replace("._pth", ".zip") + "\n.\nLib/site-packages\nLib/site-packages/win32\n"
                        "Lib/site-packages/win32/lib\nLib/site-packages/Pythonwin\nimport site\n", encoding="ascii")
         (root / "runtime-id.txt").write_text(fingerprint(), encoding="ascii")
+        print("检查便携运行库能否加载依赖…", flush=True)
         subprocess.run([str(root/"python.exe"), "-I", "-B", "-c",
                         "from PySide6 import QtQuick, QtQuickControls2; import yaml,psutil,win32crypt,comtypes.client; from PIL import Image"],
                        cwd=root, check=True)
+        print(f"压缩便携运行库：{target.name}", flush=True)
         zip_tree(root, target, runtime=True)
     return target
 
@@ -170,25 +222,35 @@ def build_windows(version):
         app = folder / "versions" / version
         runtime = fingerprint()
         libs = folder / "runtime" / runtime
+        print(f"[1/7] 收集 {version} 的源码和资源…", flush=True)
         collect_source(app, version, public_root=folder)
         runtime_zip = OUT / runtime_name(runtime)
+        print("[2/7] 准备便携运行库…", flush=True)
         if not runtime_zip.is_file():
             runtime_zip = build_runtime()
+        else:
+            print(f"使用本地运行库：{runtime_zip.name}", flush=True)
+        print("解压便携运行库…", flush=True)
         with zipfile.ZipFile(runtime_zip) as z:
             z.extractall(libs)
         (folder / "current.txt").write_text(version, encoding="ascii")
         csc = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
         exe = folder / "EyE Care.exe"
+        print("[3/7] 编译 Windows 启动器…", flush=True)
         subprocess.run([str(csc), "/nologo", "/target:winexe", "/platform:x64", "/optimize+",
                         "/reference:System.Windows.Forms.dll", "/utf8output", "/codepage:65001",
                         "/win32icon:"+str(folder/"docs/picture/icon.ico"), "/out:"+str(exe),
                         str(Path(__file__).with_name("Launcher.cs"))], check=True)
         shutil.copy2(exe, folder / "EyE Care Updater.exe")
+        print("[4/7] 生成文件清单、压缩完整 ZIP 并计算 SHA-256…", flush=True)
         archive, checksum = create_archive(folder, work, version)
+        print("[5/7] 校验完整 ZIP 内容…", flush=True)
         verify_archive(archive)
         install_dir = DIST / folder.name
         occupied = install_dir.exists()
+        print("[6/7] 验证打包后的程序启动…", flush=True)
         verify_startup(folder)
+        print("[7/7] 保存完整包和校验文件…", flush=True)
         if not occupied:
             folder.rename(install_dir)
         os.replace(archive, DIST / archive.name)

@@ -7,6 +7,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from dataclasses import dataclass
 from typing import Callable, Optional
 
 from ..utils.time_utils import local_date_today
@@ -14,7 +15,16 @@ from ..utils.time_utils import local_date_today
 log = logging.getLogger(__name__)
 
 MIN_INTERVAL_S = 60
+NOTIFY_RETRY_S = 5.0
+_DISPATCH_LEASE_S = 5.0
 _MAX_PROMPT_KEYS = 128
+
+
+@dataclass
+class _PendingPrompt:
+    key: tuple[str, int, int]
+    extra: dict
+    dispatch_deadline: float | None
 
 
 class NotificationManager:
@@ -30,12 +40,13 @@ class NotificationManager:
         mark_notified: Optional[Callable[[], None]] = None,
     ):
         self._dispatcher = dispatcher
-        self._show_toast = show_toast_fallback or (lambda _: None)
+        self._show_toast = show_toast_fallback
         self._min_interval_s = max(1, int(min_interval_s))
         self._last_show_time: float = 0.0
         # prompt_key = (local_date, rest_cycle, work_bucket)
         self._shown_prompt_keys: set[tuple] = set()
-        self._pending_prompt_keys: dict[tuple, dict] = {}
+        self._pending_prompt: _PendingPrompt | None = None
+        self._retry_after = 0.0
         self._mark_notified = mark_notified
         self._pending_lock = threading.Lock()
 
@@ -77,84 +88,84 @@ class NotificationManager:
         prompt_key = (local_date, cycle, work_bucket)
         now = time.monotonic()
 
-        # 0 表示本进程尚未展示过提醒；不能拿系统启动后的 monotonic 秒数与 0 做冷却，
-        # 否则开机不足 min_interval_s 时首条提醒会被误挡。
-        if self._last_show_time > 0.0 and now - self._last_show_time < self._min_interval_s:
-            return
-
         with self._pending_lock:
+            pending = self._pending_prompt
+            if pending is not None and pending.dispatch_deadline is not None and now >= pending.dispatch_deadline:
+                self._pending_prompt = None
+            if self._pending_prompt is not None or now < self._retry_after:
+                return
             if prompt_key in self._shown_prompt_keys:
                 return
-            if prompt_key in self._pending_prompt_keys:
+            # 系统启动不足冷却时长时，仍允许第一次显示。
+            if self._last_show_time > 0.0 and now - self._last_show_time < self._min_interval_s:
                 return
-            # 已有任意待展示任务时不再入队，避免跨秒 (date,0)/(date,1) 或竞态导致两次 show、通知窗一闪即关
-            if self._pending_prompt_keys:
-                return
+            # 重试可能是同一轮、同一个 key。每次复制 payload，迟到回调只能处理自己那一次投递。
+            extra = dict(snapshot_extra)
+            self._pending_prompt = _PendingPrompt(prompt_key, extra, now + _DISPATCH_LEASE_S)
 
-            try:
-                from eye_care.diagnostics.debug_switch import is_debug_enabled
-                if is_debug_enabled():
-                    log.info("notify: should_prompt work_s=%s threshold_s=%s -> enqueue_show", work_s, threshold_s)
-            except ImportError:
-                log.debug("debug_switch not available; skip notify enqueue debug log")
+        try:
+            self._dispatcher.post_notify_show(extra, prompt_key)
+        except Exception:
+            self.on_notify_complete(prompt_key, None, extra, retry_delay_s=NOTIFY_RETRY_S)
+            log.exception("rest notification dispatch failed prompt_key=%s", prompt_key)
 
-            self._pending_prompt_keys[prompt_key] = snapshot_extra
-            self._dispatcher.post_notify_show(snapshot_extra, prompt_key)
+    @staticmethod
+    def is_current_prompt(prompt_key: tuple[str, int, int], current_extra: dict) -> bool:
+        rest = current_extra.get("rest") or {}
+        return (
+            bool(rest.get("should_prompt"))
+            and int(rest.get("cycle") or 0) == prompt_key[1]
+            and local_date_today() == prompt_key[0]
+        )
+
+    def begin_notify(self, prompt_key: tuple[str, int, int], extra: dict) -> bool:
+        """认领当前投递。显示后由关闭、自动隐藏或取消来释放该提醒。"""
+        with self._pending_lock:
+            pending = self._pending_prompt
+            if pending is None or pending.key != prompt_key or pending.extra is not extra:
+                return False
+            if pending.dispatch_deadline is None:
+                return False
+            if time.monotonic() >= pending.dispatch_deadline:
+                self._pending_prompt = None
+                return False
+            pending.dispatch_deadline = None
+            return True
 
     def on_notify_complete(
         self,
-        prompt_key: tuple[str, int],
+        prompt_key: tuple[str, int, int],
         result: Optional[bool],
         extra: dict,
         *,
         mark_notified: bool = True,
+        retry_delay_s: float = 0.0,
     ) -> None:
-        if prompt_key is None or extra is None:
-            return
-        extra = extra or {}
         with self._pending_lock:
-            self._pending_prompt_keys.pop(prompt_key, None)
-        try:
-            from eye_care.diagnostics.debug_switch import is_debug_enabled
-            dbg = is_debug_enabled() and bool((extra.get("debug") or {}).get("notify"))
-        except ImportError:
-            dbg = False
-
-        if result is True:
-            if dbg:
-                log.info("notify: show_done(result=True)")
+            pending = self._pending_prompt
+            if pending is None or pending.key != prompt_key or pending.extra is not extra:
+                return
             try:
-                if mark_notified and callable(self._mark_notified) and not extra.get("debug_only") and prompt_key[-1] >= 0:
-                    self._mark_notified()
+                if result is False:
+                    retry_delay_s = NOTIFY_RETRY_S
+                    if self._show_toast is not None:
+                        self._show_toast(extra)
+                        result = True
+                if result is not True:
+                    return
+                # Controller 已处理 snooze/dismiss 时，由连续用眼时长决定下次提醒。
+                if mark_notified:
+                    if callable(self._mark_notified):
+                        self._mark_notified()
+                    self._shown_prompt_keys.add(prompt_key)
+                    self._prune_shown_keys()
+                self._last_show_time = time.monotonic()
             except Exception:
-                log.exception("notify: _mark_notified failed on result=True")
-            # Controller 已自行安排 snooze/dismiss 时，不永久记住当前 bucket；否则短冷却后
-            # 即使 controller 重新放行，也会被同一个 prompt_key 吞掉。
-            if mark_notified:
-                self._shown_prompt_keys.add(prompt_key)
-                self._prune_shown_keys()
-            self._last_show_time = time.monotonic()
-            return
-
-        if result is None:
-            if dbg:
-                log.info("notify: defer (window not ready), will retry next poll")
-            return
-
-        try:
-            self._show_toast(extra)
-            if dbg:
-                log.info("notify: fallback toast ok")
-            try:
-                if callable(self._mark_notified):
-                    self._mark_notified()
-            except Exception:
-                log.exception("notify: _mark_notified failed on fallback toast")
-            self._shown_prompt_keys.add(prompt_key)
-            self._prune_shown_keys()
-            self._last_show_time = time.monotonic()
-        except Exception as e:
-            log.warning("rest notification fallback (toast) failed: %s", e, exc_info=True)
+                retry_delay_s = NOTIFY_RETRY_S
+                log.exception("rest notification completion failed prompt_key=%s", prompt_key)
+            finally:
+                self._pending_prompt = None
+                self._retry_after = time.monotonic() + retry_delay_s if retry_delay_s > 0 else 0.0
 
     def _prune_shown_keys(self) -> None:
         if len(self._shown_prompt_keys) <= _MAX_PROMPT_KEYS:
@@ -166,22 +177,11 @@ class NotificationManager:
         if len(self._shown_prompt_keys) > _MAX_PROMPT_KEYS:
             self._shown_prompt_keys = set(list(self._shown_prompt_keys)[-_MAX_PROMPT_KEYS:])
 
-    def clear_last_shown_key(self) -> None:
-        today = local_date_today()
-        before_count = len(self._shown_prompt_keys)
-        self._shown_prompt_keys = {k for k in self._shown_prompt_keys if k[0] < today}
-        after_count = len(self._shown_prompt_keys)
-        if before_count != after_count:
-            log.info("已清除今日通知去重标记: 清除前=%s, 清除后=%s", before_count, after_count)
-
     def reset_runtime_state(self) -> None:
-        """重置运行时状态：清空待处理队列、重置最后显示时间、清理今日去重标记。
-        
-        用于通知功能被禁用时清理状态，确保重新启用时不会受到残留状态影响。
-        线程安全：在内部锁保护下执行。
-        """
+        """通知功能关闭时释放待处理请求并清除本进程的通知冷却。"""
         with self._pending_lock:
-            self._pending_prompt_keys.clear()
+            self._pending_prompt = None
+            self._retry_after = 0.0
             self._last_show_time = 0.0
-            self.clear_last_shown_key()
+            self._shown_prompt_keys.clear()
         log.debug("NotificationManager runtime state reset")

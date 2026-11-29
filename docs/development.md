@@ -5,6 +5,9 @@
 ## 用 menu.bat 发版
 
 1. 需要安装包时，选 **1 制作完整 Windows 包**，输入要打包的版本号。ZIP 和 SHA-256 校验文件放在 `dist/`。若 `dist/EyE Care/` 还不存在，也会生成这份可直接打开的程序目录。若已有该目录，保留原目录，本次的新程序从 ZIP 解压。首次安装、重新安装或迁移电脑时，都可以使用完整 ZIP。
+
+   打包窗口会显示每个阶段以及依赖下载的字节进度。PyPI 依赖优先从阿里云镜像下载，失败后尝试官方地址，下载完成后按锁定的 SHA-256 校验。
+
 2. 日常先提交并推送改动。双击根目录的 `menu.bat`，选 **3 发布稳定版到 GitHub**，确认版本号。维护电脑需要 Git、Python 和已登录的 GitHub CLI。首次使用要把 `.github/workflows/source-release.yml` 提交到默认分支，并在仓库启用 GitHub Actions。
 3. GitHub 会对选定的提交制作源码包、验证启动，再创建 `v版本号` 标签和 Release。任务结果可在菜单输出的 Actions 链接查看。选 **2 制作源码更新包** 可在本地先检查 ZIP。
 4. Python 或依赖更新时，修改 `scripts/release/runtime-lock.json` 中的官方文件地址、版本和 SHA-256。变更运行库目录的构建方式时递增 `layout`。源码包会写入发布时选择的版本号。

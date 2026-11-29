@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import threading
-import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -51,26 +50,21 @@ def _controller(*, work_s: int = 0) -> AppController:
     )
     c.state = ControllerState()
     c._lock = threading.RLock()
-    c._stop = _OneTickStop()
-    c._tick_mono_last = time.monotonic() - 1.1
+    c._tick_mono_last = 1000.0
     c._tick_accum = 0.0
-    c._last_flush = time.monotonic()
-    c._last_checkpoint = time.monotonic()
-    c._last_app_paths_persist = time.monotonic()
+    c._last_tick_countable = True
+    c._last_flush = c._tick_mono_last
+    c._last_checkpoint = c._tick_mono_last
+    c._last_app_paths_persist = c._tick_mono_last
     c._checkpoint_inflight = False
     c._checkpoint_lock = threading.Lock()
 
     c._last_idle_s = 0
-    c._prev_idle_s = 0
     c._last_fg_short = ""
-    c._last_count_app = ""
     c._app_paths = {}
     c._session_inactive_since_mono = 0.0
-    c._idle_probe_failed_since_mono = 0.0
-    c._last_screen_activity_mono = 0.0
     c._auto_idle_entered_at = 0.0
     c._auto_idle_min_duration = 0.0
-    c._auto_idle_entry_idle = -1
     c._fs_true_streak = 0
     c._fs_false_streak = 0
     c._fs_stable = False
@@ -90,7 +84,6 @@ def _controller(*, work_s: int = 0) -> AppController:
 
     c._debug_notify = False
     c._debug_last_log_ts = 0.0
-    c._debug_last_tick_log_ts = 0.0
     c._auto_settle_diag_ts = 0.0
     c._browser_watcher = _Watcher()
     c.repo = _Repo()
@@ -110,13 +103,24 @@ def _controller(*, work_s: int = 0) -> AppController:
     return c
 
 
-def _run_tick(c: AppController, *, interactive: bool, idle: int | None, app: str, fullscreen: bool = False) -> None:
+def _run_tick(
+    c: AppController,
+    *,
+    interactive: bool = True,
+    idle: int | None = 0,
+    app: str = "editor",
+    fullscreen: bool = False,
+    elapsed: float = 1.1,
+) -> None:
+    c._stop = _OneTickStop()
     fg = SimpleNamespace(app_short=app, exe_path=f"C:/{app}.exe")
+    now = c._tick_mono_last + elapsed
     with (
         patch("eye_care.controller.app_controller.is_user_session_interactive", return_value=interactive),
         patch("eye_care.controller.app_controller.get_idle_seconds_checked", return_value=idle),
         patch("eye_care.controller.app_controller.get_foreground", return_value=fg),
         patch("eye_care.controller.app_controller.is_foreground_fullscreen", return_value=fullscreen),
+        patch("eye_care.controller.app_controller.time.monotonic", return_value=now),
         patch("eye_care.controller.app_controller.time.sleep", return_value=None),
     ):
         c._tick_loop()
@@ -128,26 +132,23 @@ class TimingStateTests(unittest.TestCase):
         self.assertEqual(QmlRestOverlay._fmt(19.0), "00:19")
         self.assertEqual(QmlRestOverlay._fmt(-0.01), "00:00")
 
-    def test_auto_dnd_game_keeps_counting_after_keyboard_idle(self) -> None:
+    def test_auto_dnd_app_still_pauses_at_idle_threshold(self) -> None:
         c = _controller(work_s=58)
+        c.cfg.reminder_rest_seconds = 120
 
-        _run_tick(c, interactive=True, idle=600, app="game")
+        _run_tick(c, idle=59, app="game")
+        _run_tick(c, idle=60, app="game")
 
         self.assertTrue(c.state.is_dnd)
         self.assertEqual(c.state.dnd_reason, "auto_app")
-        self.assertFalse(c.state.auto_idle)
-        self.assertGreaterEqual(c._cont_work_s, 59)
+        self.assertTrue(c.state.auto_idle)
+        self.assertEqual(c._cont_work_s, 59)
         self.assertEqual([d.app_short for d in c.repo.usage], ["game"])
 
-    def test_idle_threshold_is_not_doubled_by_activity_tracking(self) -> None:
+    def test_active_to_idle_settles_after_the_configured_interval(self) -> None:
         c = _controller(work_s=30)
-        _run_tick(c, interactive=True, idle=59, app="editor")
-
-        c._stop = _OneTickStop()
-        c._tick_mono_last = time.monotonic() - 1.1
-        # 测试循环不真的 sleep；补上两拍之间经过的 1 秒。
-        c._last_screen_activity_mono -= 1.1
-        _run_tick(c, interactive=True, idle=60, app="editor")
+        _run_tick(c, idle=59)
+        _run_tick(c, idle=60)
 
         self.assertTrue(c.state.auto_idle)
         self.assertEqual(c._cont_work_s, 0)
@@ -156,27 +157,22 @@ class TimingStateTests(unittest.TestCase):
 
     def test_due_game_prompt_is_released_when_auto_dnd_ends(self) -> None:
         c = _controller(work_s=59)
-        _run_tick(c, interactive=True, idle=600, app="game")
+        _run_tick(c, app="game")
         self.assertTrue(c._rest_due)
         self.assertFalse(c._get_runtime_extra()["rest"]["should_prompt"])
 
-        c._stop = _OneTickStop()
-        c._tick_mono_last = time.monotonic() - 1.1
-        _run_tick(c, interactive=True, idle=600, app="editor")
+        _run_tick(c)
 
         self.assertFalse(c.state.is_dnd)
         self.assertFalse(c.state.auto_idle)
         self.assertTrue(c._get_runtime_extra()["rest"]["should_prompt"])
 
-    def test_fullscreen_dnd_counts_and_releases_due_prompt_after_debounce(self) -> None:
+    def test_fullscreen_dnd_pauses_at_idle_and_releases_prompt_on_return(self) -> None:
         c = _controller(work_s=58)
-        c.cfg.app_auto_dnd_on_focus = {}
-
-        # 进入全屏需连续两拍；第一拍仍有键鼠输入，第二拍即使键鼠已 idle 也应计时。
-        _run_tick(c, interactive=True, idle=0, app="player", fullscreen=True)
-        c._stop = _OneTickStop()
-        c._tick_mono_last = time.monotonic() - 1.1
-        _run_tick(c, interactive=True, idle=600, app="player", fullscreen=True)
+        c.cfg.reminder_rest_seconds = 120
+        _run_tick(c, app="player", fullscreen=True)
+        self.assertFalse(c.state.is_dnd)
+        _run_tick(c, app="player", fullscreen=True)
 
         self.assertTrue(c.state.is_dnd)
         self.assertEqual(c.state.dnd_reason, "auto_fullscreen")
@@ -184,19 +180,41 @@ class TimingStateTests(unittest.TestCase):
         self.assertEqual([d.app_short for d in c.repo.usage], ["player", "player"])
         self.assertFalse(c._get_runtime_extra()["rest"]["should_prompt"])
 
-        # 退出全屏需连续四拍，离开后应恢复正常并释放到期提醒。
-        for _ in range(4):
-            c._stop = _OneTickStop()
-            c._tick_mono_last = time.monotonic() - 1.1
-            _run_tick(c, interactive=True, idle=600, app="editor", fullscreen=False)
+        _run_tick(c, idle=60, app="player", fullscreen=True)
+        self.assertTrue(c.state.auto_idle)
+        self.assertTrue(c.state.is_dnd)
+        self.assertEqual(c._cont_work_s, 60)
+        self.assertEqual(len(c.repo.usage), 2)
+
+        for _ in range(3):
+            _run_tick(c, idle=61)
+            self.assertTrue(c.state.is_dnd)
+        _run_tick(c, idle=62)
 
         self.assertFalse(c.state.is_dnd)
+        self.assertTrue(c.state.auto_idle)
+        self.assertFalse(c._get_runtime_extra()["rest"]["should_prompt"])
+        _run_tick(c)
         self.assertFalse(c.state.auto_idle)
         self.assertTrue(c._get_runtime_extra()["rest"]["should_prompt"])
 
+    def test_disabling_fullscreen_dnd_discards_the_debounce_state(self) -> None:
+        c = _controller()
+        _run_tick(c, fullscreen=True)
+        _run_tick(c, fullscreen=True)
+        self.assertTrue(c.state.is_dnd)
+
+        c.cfg.fullscreen_dnd = False
+        _run_tick(c, fullscreen=True)
+        self.assertFalse(c.state.is_dnd)
+
+        c.cfg.fullscreen_dnd = True
+        _run_tick(c, fullscreen=True)
+        self.assertFalse(c.state.is_dnd)
+
     def test_remote_disconnect_stops_usage_immediately(self) -> None:
         c = _controller(work_s=30)
-        c._session_inactive_since_mono = time.monotonic() - 10
+        c._session_inactive_since_mono = c._tick_mono_last - 10
 
         _run_tick(c, interactive=False, idle=0, app="game")
 
@@ -217,7 +235,7 @@ class TimingStateTests(unittest.TestCase):
     def test_remote_disconnect_long_enough_completes_rest(self) -> None:
         c = _controller(work_s=59)
         c._rest_due = True
-        c._session_inactive_since_mono = time.monotonic() - 61
+        c._session_inactive_since_mono = c._tick_mono_last - 61
 
         _run_tick(c, interactive=False, idle=0, app="game")
 
@@ -229,12 +247,57 @@ class TimingStateTests(unittest.TestCase):
     def test_suspend_sized_unobserved_gap_is_not_attributed_as_usage(self) -> None:
         c = _controller(work_s=59)
         c._rest_due = True
-        c._tick_mono_last = time.monotonic() - 61
-
-        _run_tick(c, interactive=True, idle=0, app="editor")
+        _run_tick(c, elapsed=61)
 
         self.assertEqual(c._cont_work_s, 0)
         self.assertFalse(c._rest_due)
+        self.assertEqual(c.repo.usage, [])
+
+    def test_unlock_does_not_add_time_from_the_locked_interval(self) -> None:
+        c = _controller(work_s=30)
+        _run_tick(c, elapsed=0.75)
+        _run_tick(c, interactive=False, app="lockapp")
+        _run_tick(c, elapsed=4.08)
+
+        self.assertTrue(c.state.session_interactive)
+        self.assertFalse(c.state.auto_idle)
+        self.assertEqual(c._cont_work_s, 30)
+        self.assertEqual(c.repo.usage, [])
+
+        _run_tick(c, elapsed=1.0)
+        self.assertEqual(c._cont_work_s, 31)
+        self.assertEqual([d.seconds for d in c.repo.usage], [1])
+
+    def test_short_recovery_interval_after_idle_is_not_counted(self) -> None:
+        c = _controller()
+        _run_tick(c, idle=60)
+        _run_tick(c, elapsed=1.5)
+        self.assertEqual(c.repo.usage, [])
+        _run_tick(c, elapsed=1.0)
+        self.assertEqual([d.seconds for d in c.repo.usage], [1])
+
+    def test_fractional_ticks_do_not_count_seconds_twice(self) -> None:
+        c = _controller()
+        _run_tick(c, elapsed=0.95)
+        _run_tick(c, elapsed=1.10)
+
+        self.assertEqual(c._cont_work_s, 2)
+        self.assertEqual([d.seconds for d in c.repo.usage], [2])
+
+    def test_short_unobserved_gap_is_not_attributed_or_counted_as_rest(self) -> None:
+        c = _controller(work_s=30)
+        _run_tick(c, elapsed=4.0)
+        self.assertEqual(c._cont_work_s, 30)
+        self.assertEqual(c.repo.usage, [])
+
+    def test_manual_dnd_retains_its_mode_during_idle_and_lock(self) -> None:
+        c = _controller(work_s=30)
+        c.set_run_mode("dnd")
+        _run_tick(c, idle=60, fullscreen=True)
+        self.assertTrue(c.state.auto_idle)
+        self.assertEqual(c._cont_work_s, 30)
+        _run_tick(c, interactive=False)
+        self.assertEqual(c.state.dnd_reason, "manual")
         self.assertEqual(c.repo.usage, [])
 
     def test_auto_idle_never_releases_a_due_prompt(self) -> None:

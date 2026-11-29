@@ -57,7 +57,7 @@ class ControllerState:
     is_dnd: bool = False
     # 暂停（手动，原“离开”）：不记录 usage、不增长 cont_work、不触发 rest/notify；不持久化。
     force_idle: bool = False
-    # 自动 idle：一段时间无操作时由正常模式自动进入，托盘/模式显示 idle；恢复操作后回到正常。勿扰时不自动进入。
+    # 自动暂离独立于勿扰；恢复操作后按当前勿扰状态显示。
     auto_idle: bool = False
     # 当前 Windows 会话是否可见且可交互；锁屏、远程桌面断开时为 False。
     session_interactive: bool = True
@@ -65,7 +65,6 @@ class ControllerState:
     # 自动来源之间允许直接交接，避免先恢复 normal、下一拍又进入 dnd 的闪烁。
     dnd_reason: Optional[str] = None  # "manual" | "auto_app" | "auto_fullscreen" | None
     auto_dnd_trigger_app: Optional[str] = None
-    prev_mode_before_auto_dnd: str = "normal"
 
 
 class AppController:
@@ -95,9 +94,7 @@ class AppController:
 
         # transient runtime states (not persisted)
         self._last_idle_s: int = 0
-        self._prev_idle_s: int = 0
         self._last_fg_short: str = ""
-        self._last_count_app: str = ""  # last app we actually counted seconds for (for idle rollback)
         self._app_paths: dict[str, str] = {}  # app_short -> exe_path (persisted to app_paths.json for icon API)
         self._last_app_paths_persist: float = 0.0
 
@@ -106,10 +103,6 @@ class AppController:
         self._auto_idle_min_duration: float = 1.0  # 最小保持 1 秒
         # 远程会话断开/锁屏不一定能从 GetLastInputInfo 得到可靠 idle，单独累计不可交互时长。
         self._session_inactive_since_mono: float = 0.0
-        self._idle_probe_failed_since_mono: float = 0.0
-        # 自动勿扰（全屏视频/游戏、指定应用）本身代表持续屏幕活动。记录最近一次这种
-        # 活动，退出勿扰时把此前累积的键鼠 idle 截断，确保到期提醒能立即释放。
-        self._last_screen_activity_mono: float = 0.0
         # 全屏勿扰去抖：原始 is_foreground_fullscreen() 会因前台短暂切换（通知/游戏内浮层/
         # alt-tab 一闪）频繁抖动，导致 dnd 反复横跳——刷爆事件日志、狂闪托盘、还会把
         # auto-settle 的判定吃掉。用连续同向计数做迟滞：进入要连续 True、退出要连续 False。
@@ -154,7 +147,6 @@ class AppController:
         # debug flags (runtime, non-persisted)
         self._debug_notify: bool = False
         self._debug_last_log_ts: float = 0.0
-        self._debug_last_tick_log_ts: float = 0.0
         self._auto_settle_diag_ts: float = 0.0  # 离开自动结算诊断日志的节流时间戳
         self._debug_post_notify_show_cb: Optional[Callable[[], None]] = None
 
@@ -169,6 +161,7 @@ class AppController:
         # tick timing (use monotonic to avoid drift when loop is slower than interval)
         self._tick_mono_last: float = 0.0
         self._tick_accum: float = 0.0
+        self._last_tick_countable: bool = False
 
         # 浏览器 domain 采集探针：非 Windows / 无 comtypes / 构造异常 → no-op（绝不抛）。
         # 隐私：完整 URL 只存在于 watcher worker 线程内，controller 只拿到 domain。
@@ -303,6 +296,7 @@ class AppController:
         # reset tick clock so usage seconds follows real elapsed time
         self._tick_mono_last = time.monotonic()
         self._tick_accum = 0.0
+        self._last_tick_countable = False
         self._thr = threading.Thread(target=self._tick_loop, daemon=True, name="tick_loop")
         self._thr.start()
         # no-op watcher 的 start 也是 no-op，统一调用无需分支
@@ -413,25 +407,15 @@ class AppController:
 
     # ----- commands -----
     def set_dnd(self, on: bool) -> None:
-        # 计算"模式签名"：dnd + force_idle
-        before_mode = "dnd" if self.state.is_dnd else ("leave" if self.state.force_idle else "normal")
-        self.state.force_idle = False  # 切换到勿扰/正常即退出离开
-        self.state.is_dnd = bool(on)
-        self.state.dnd_reason = "manual" if on else None
-        self.state.auto_dnd_trigger_app = None
-        after_mode = "dnd" if self.state.is_dnd else ("leave" if self.state.force_idle else "normal")
-        # 用模式签名判断是否发事件
-        if before_mode != after_mode:
-            self._emit_event(
-                name="mode_set",
-                payload={"mode": after_mode},
-            )
+        self.set_run_mode("dnd" if on else "normal")
 
     def set_force_idle(self, on: bool) -> None:
         """离开（手动）：仅支持开启；关闭只能通过切换到正常/勿扰/离开。"""
-        before = bool(self.state.force_idle)
-        self.state.force_idle = bool(on)
-        after = bool(self.state.force_idle)
+        with self._lock:
+            before = self.state.force_idle
+            self.state.force_idle = after = bool(on)
+            if before != after:
+                self._last_tick_countable = False
         if before != after:
             self._emit_event(
                 name="mode_force_idle_set",
@@ -443,29 +427,26 @@ class AppController:
         mode = (mode or "").strip().lower()
         if mode not in ("normal", "dnd", "leave"):
             return
-        before = self._current_mode()
-        self.state.auto_idle = False  # 任意手动切模式都清除自动 idle
-        self.state.is_paused = False  # 兼容透传，默认始终 False
-        self.state.is_dnd = mode == "dnd"
-        self.state.force_idle = mode == "leave"
-        if mode == "dnd":
-            self.state.dnd_reason = "manual"
+        with self._lock:
+            before = self._selected_run_mode()
+            if self.state.force_idle != (mode == "leave"):
+                self._last_tick_countable = False
+            self.state.is_paused = False  # 兼容透传，默认始终 False
+            self.state.is_dnd = mode == "dnd"
+            self.state.force_idle = mode == "leave"
+            self.state.dnd_reason = "manual" if mode == "dnd" else None
             self.state.auto_dnd_trigger_app = None
-        else:
-            self.state.dnd_reason = None
-            self.state.auto_dnd_trigger_app = None
-        after = self._current_mode()
-        if before != after:
+        if before != mode:
             self._emit_event(
                 name="mode_set",
-                payload={"mode": after},
+                payload={"mode": mode},
             )
 
     def _reconcile_auto_dnd(self, *, auto_app: str, auto_fullscreen: bool) -> None:
         """合并应用/全屏两个自动勿扰来源，并只在有效模式变化时切换状态。"""
         state = self.state
         current_reason = str(getattr(state, "dnd_reason", "") or "")
-        if current_reason == "manual" or state.force_idle or state.auto_idle:
+        if current_reason == "manual" or state.force_idle:
             return
         if state.is_dnd and current_reason not in ("auto_app", "auto_fullscreen"):
             return
@@ -481,7 +462,6 @@ class AppController:
                 return
             if state.is_dnd:
                 return
-            state.prev_mode_before_auto_dnd = self._current_mode()
             state.is_dnd = True
             state.dnd_reason = desired_reason
             state.auto_dnd_trigger_app = desired_app or None
@@ -491,17 +471,15 @@ class AppController:
         if current_reason not in ("auto_app", "auto_fullscreen"):
             return
         previous_reason = current_reason
-        prev = str(getattr(state, "prev_mode_before_auto_dnd", "normal") or "normal")
         state.dnd_reason = None
         state.auto_dnd_trigger_app = None
         state.is_dnd = False
-        state.force_idle = prev == "leave"
         with self._lock:
             # 勿扰结束只放行此前被勿扰挡住、尚未处理的提醒；不能覆盖用户已经做出的跳过/忽略选择。
             if self._rest_due and not bool(getattr(self, "_rest_prompt_acknowledged", False)):
                 self._rest_notified = False
                 self._rest_next_prompt_work_s = 0
-        self._emit_event(name="mode_set", payload={"mode": prev, "reason": previous_reason + "_leave"})
+        self._emit_event(name="mode_set", payload={"mode": "normal", "reason": previous_reason + "_leave"})
 
     def get_display_name(self, app_short: str) -> str:
         """M4：显示名（去 .exe + 别名），仅展示层。"""
@@ -522,13 +500,14 @@ class AppController:
         """
         with self._lock:
             self._is_resting = True
+            self._last_tick_countable = False
             # clear any pending snooze so overlay can complete normally
             self._rest_snooze_until = 0.0
             self._rest_next_prompt_work_s = 0
             self._rest_prompt_acknowledged = True
         self._emit_event(name="rest_begin", payload={"ack_work_s": int(self._cont_work_s)})
 
-    def rest_complete(self) -> None:
+    def rest_complete(self, *, recheck_idle: bool = True) -> None:
         """Rest finished. Reset continuous work & clear reminder state."""
         should_emit = False
         with self._lock:
@@ -557,8 +536,8 @@ class AppController:
                 should_emit = True
         if should_emit:
             self._emit_event(name="rest_complete", payload={})
-        # [FIX] 补偿进入：rest 结束后若用户仍 idle，补偿进入 auto_idle（但不 rollback）
-        self._compensate_auto_idle_on_exit_rest()
+        if recheck_idle:
+            self._compensate_auto_idle_on_exit_rest()
 
     def rest_snooze(self) -> None:
         """User clicked '跳过/取消本轮休息'.
@@ -746,9 +725,7 @@ class AppController:
                 log_exception_summary(log, "DIAG_EXCEPTION", "controller fallback", "degrade_continue", detail=str(e)[:200], reason_code="E_CONTROLLER_FALLBACK")
 
     # ----- timeline / events helpers -----
-    def _current_mode(self) -> str:
-        if self.state.auto_idle:
-            return "idle"
+    def _selected_run_mode(self) -> str:
         if self.state.force_idle:
             return "leave"
         if self.state.is_dnd:
@@ -825,6 +802,7 @@ class AppController:
                 and (not self.state.auto_idle)
                 and bool(getattr(self.state, "session_interactive", True))
                 and (not is_resting)
+                and bool(last_fg)
                 and (not self.is_blacklisted(last_fg or ""))
             ):
                 should_prompt = True
@@ -1015,35 +993,15 @@ class AppController:
         threading.Thread(target=_run, daemon=True, name="checkpoint").start()
 
     def _compensate_auto_idle_on_exit_rest(self) -> None:
-        """补偿进入：rest 结束后若用户仍 idle，补偿进入 auto_idle（但不 rollback）。
-
-        触发条件：
-        - idle_s >= idle_threshold_s
-        - 且当前不在 dnd/leave/auto_idle/resting
-
-        动作：
-        - auto_idle=True
-        - 设置进入 idle 的时间戳（防闪烁）
-        - 明确不走 rollback
-        """
+        """休息由界面结束时，补查用户是否仍处于暂离。"""
         try:
             idle_th = int(getattr(self.cfg, "idle_threshold_s", 60) or 60)
             session_interactive = bool(is_user_session_interactive())
-            self.state.session_interactive = session_interactive
-            if not session_interactive:
-                if not self.state.is_dnd and not self.state.force_idle and not self.state.auto_idle and not self._is_resting:
+            idle = get_idle_seconds_checked() if session_interactive else None
+            with self._lock:
+                if (idle is None or idle >= idle_th) and not self.state.auto_idle and not self._is_resting:
                     self.state.auto_idle = True
                     self._auto_idle_entered_at = time.monotonic()
-                    self._auto_idle_entry_idle = idle_th
-                return
-            idle_value = get_idle_seconds_checked()
-            idle = int(idle_value) if idle_value is not None else idle_th
-            # 触发条件：idle 满足阈值 且 当前在 normal 模式（非 dnd/leave/auto_idle/resting）
-            if idle >= idle_th:
-                if not self.state.is_dnd and not self.state.force_idle and not self.state.auto_idle and not self._is_resting:
-                    self.state.auto_idle = True
-                    self._auto_idle_entered_at = time.monotonic()
-                    self._auto_idle_entry_idle = idle
         except Exception:
             log.exception("_compensate_auto_idle_on_exit_rest failed")
 
@@ -1149,67 +1107,32 @@ class AppController:
                 rest_s_cfg = int(getattr(self.cfg, "reminder_rest_seconds", 20) or 20)
                 rested_gap_th = max(idle_th, rest_s_cfg)
 
-                # 睡眠/挂起期间没有任何前台采样证据，不能把恢复后的第一拍当成使用时间。
-                # 若未观测间隙已足以完成一次休息，同时重置连续用眼，避免唤醒/远程重连后
-                # 立刻弹出一条由待机时间造成的提示。
-                unobserved_rest_gap = last_mono > 0.0 and rested_gap_th > 0 and delta >= rested_gap_th
-                if unobserved_rest_gap:
-                    self._tick_accum = 0.0
-                    sec_add = 0
-                    self.rest_complete()
-                    self._rested_settled = True
-                else:
-                    self._tick_accum = float(self._tick_accum or 0.0) + delta
-                    sec_add = int(self._tick_accum)
-                    # keep fractional remainder
-                    if sec_add > 0:
-                        self._tick_accum -= float(sec_add)
-                    # cap to avoid large attribution jumps after a short scheduler/debugger stall
-                    if sec_add > 5:
-                        sec_add = 5
-                    # fallback: ensure progress when loop is near 1s but rounding produced 0
-                    if sec_add <= 0 and delta >= 0.9:
-                        sec_add = 1
+                # 跳过没有连续采样证据的间隙。长到足以休息的间隙还会重置连续用眼。
+                unobserved_rest_gap = delta >= rested_gap_th
+                observed_interval = not unobserved_rest_gap and delta <= max(2.0, 2 * interval)
 
                 now_utc = utcnow()
                 # 默认每拍先关浏览器采集；仅在下方「实际计时」块内才按需置 active=True。
                 # 保证休息/空闲/黑名单/无前台等门控不满足时 watcher 不残留 active。
                 self._browser_watcher.set_active(False)
                 session_interactive = bool(is_user_session_interactive())
-                self.state.session_interactive = session_interactive
                 if session_interactive:
                     self._session_inactive_since_mono = 0.0
                     idle_value = get_idle_seconds_checked()
-                    input_probe_ok = idle_value is not None
-                    if input_probe_ok:
-                        self._idle_probe_failed_since_mono = 0.0
-                        raw_idle = max(0, int(idle_value))
-                    else:
-                        if self._idle_probe_failed_since_mono <= 0.0:
-                            self._idle_probe_failed_since_mono = now_mono
-                        raw_idle = 0
+                    idle = max(0, int(idle_value)) if idle_value is not None else 0
                 else:
                     if self._session_inactive_since_mono <= 0.0:
                         self._session_inactive_since_mono = now_mono
-                    input_probe_ok = False
-                    raw_idle = 0
-
-                # keep previous effective idle for auto-idle exit/diagnostics
-                prev_idle = int(self._prev_idle_s)
+                    idle_value = None
+                    idle = max(0, int(now_mono - self._session_inactive_since_mono))
 
                 fg_short = ""
                 fg_exe = ""
 
-                # 自动勿扰应用必须在键鼠 idle 后仍能识别；否则视频/手柄游戏过了 idle
-                # 阈值就会丢失前台应用、退出勿扰并停止计时。
                 if session_interactive:
                     fg = get_foreground()
                     fg_short = str(fg.app_short or "")
                     fg_exe = str(fg.exe_path or "")
-                    with self._lock:
-                        self._last_fg_short = fg_short
-                        if fg_short and fg_exe:
-                            self._app_paths[fg_short] = fg_exe
 
                 # 应用与全屏自动勿扰统一裁决，避免两个来源交叠时闪烁。
                 auto_dnd_apps = getattr(self.cfg, "app_auto_dnd_on_focus", None) or {}
@@ -1217,8 +1140,8 @@ class AppController:
                 fullscreen_dnd_on = bool(getattr(self.cfg, "fullscreen_dnd", False))
                 raw_fullscreen = is_foreground_fullscreen() if (session_interactive and fullscreen_dnd_on) else False
                 # 去抖：连续同向计数，跨过阈值才翻转稳定判定，过滤瞬时抖动。
-                if not session_interactive:
-                    # 会话已经不可见时无需保留全屏去抖，立即退出自动勿扰。
+                if not session_interactive or not fullscreen_dnd_on:
+                    # 会话不可交互或关闭全屏勿扰时，丢弃旧的全屏状态。
                     self._fs_true_streak = 0
                     self._fs_false_streak = 0
                     self._fs_stable = False
@@ -1234,118 +1157,73 @@ class AppController:
                     elif self._fs_stable and self._fs_false_streak >= FULLSCREEN_LEAVE_TICKS:
                         self._fs_stable = False
                 is_fullscreen = fullscreen_dnd_on and self._fs_stable
-                self._reconcile_auto_dnd(auto_app=auto_dnd_app, auto_fullscreen=bool(is_fullscreen))
 
-                dnd_reason = str(getattr(self.state, "dnd_reason", "") or "")
-                auto_dnd_active = bool(self.state.is_dnd and dnd_reason in ("auto_app", "auto_fullscreen"))
-
-                # 有效 idle：自动勿扰媒体视为持续屏幕活动。退出自动勿扰后，用最近一次
-                # 已观测屏幕活动截断 GetLastInputInfo 在整段视频/游戏期间累积的键鼠 idle，
-                # 这样到期提醒会立即弹出，而不会被误判成“已经离开并完成休息”。
-                if not session_interactive:
-                    idle = max(0, int(now_mono - self._session_inactive_since_mono))
-                elif not input_probe_ok:
-                    idle = max(0, int(now_mono - self._idle_probe_failed_since_mono))
-                elif auto_dnd_active:
-                    self._last_screen_activity_mono = now_mono
-                    idle = 0
-                elif raw_idle < idle_th:
-                    # GetLastInputInfo 已给出真实 idle；保存“最后输入时刻”而非当前采样时刻。
-                    # 否则 raw_idle 从 threshold-1 跨到 threshold 时，有效 idle 会从 1 秒
-                    # 重新开始累计，导致自动暂离阈值近似翻倍。
-                    self._last_screen_activity_mono = max(0.0, now_mono - raw_idle)
-                    idle = raw_idle
-                elif self._last_screen_activity_mono > 0.0:
-                    idle = min(raw_idle, max(0, int(now_mono - self._last_screen_activity_mono)))
-                else:
-                    idle = raw_idle
-
+                # 勿扰只影响提醒。已锁屏、输入未知或达到空闲阈值都暂停计时。
+                screen_active = session_interactive and idle_value is not None and idle < idle_th
                 with self._lock:
+                    prev_idle = self._last_idle_s
                     self._last_idle_s = idle
-                    self._prev_idle_s = idle
+                    self._last_fg_short = fg_short
+                    self.state.session_interactive = session_interactive
+                    if fg_short and fg_exe:
+                        self._app_paths[fg_short] = fg_exe
 
-                screen_active = bool(session_interactive and (auto_dnd_active or (input_probe_ok and idle < idle_th)))
-
-                # 退出自动 idle：用户恢复操作，回到原模式（仅当是自动进入的，且已保持最小持续时间）
-                can_exit_auto_idle = (
-                    self.state.auto_idle
-                    and time.monotonic() - self._auto_idle_entered_at >= self._auto_idle_min_duration
-                )
-                if self.state.auto_idle and not hasattr(self, '_auto_idle_entry_idle'):
-                    self._auto_idle_entry_idle = prev_idle if prev_idle >= idle_th else idle
-                if self.state.auto_idle and can_exit_auto_idle and screen_active:
-                    self.state.auto_idle = False
-                    self._auto_idle_entered_at = 0.0
-                    self._auto_idle_entry_idle = -1
-
-                # 电平触发进入自动暂离，覆盖“在自动勿扰中跨过 idle 阈值、随后退出勿扰”
-                # 这种不会再产生传统阈值边沿的情况。会话断开则立即显示暂离，但按真实断开
-                # 持续时间决定何时完成休息。
-                should_auto_idle = (not session_interactive) or (not input_probe_ok) or idle >= idle_th
-                if should_auto_idle and not self.state.auto_idle and not self._is_resting:
-                    if not self.state.is_dnd and not self.state.force_idle:
+                    if self.state.auto_idle and screen_active:
+                        if now_mono - self._auto_idle_entered_at >= self._auto_idle_min_duration:
+                            self.state.auto_idle = False
+                            self._auto_idle_entered_at = 0.0
+                    elif not self.state.auto_idle and not screen_active and not self._is_resting:
                         self.state.auto_idle = True
-                        self._auto_idle_entered_at = time.monotonic()
-                        self._auto_idle_entry_idle = max(idle, idle_th)
+                        self._auto_idle_entered_at = now_mono
 
-                if session_interactive and not self.state.is_paused and not self.state.force_idle and not self.state.auto_idle:
+                    self._reconcile_auto_dnd(auto_app=auto_dnd_app, auto_fullscreen=is_fullscreen)
 
-                    # continuous work / rest reminder state machine
-                    if screen_active:
-                        # 休息遮罩期间：冻结连续用眼/不记录 usage，避免“休息中还在计时、甚至再次触发提醒”。
-                        with self._lock:
-                            is_resting = bool(self._is_resting)
+                if unobserved_rest_gap and not self._is_resting:
+                    self.rest_complete(recheck_idle=False)
+                    self._rested_settled = True
 
-                        if self.is_debug_notify():
-                            now_ts = time.monotonic()
-                            if now_ts - float(self._debug_last_tick_log_ts or 0.0) >= 5.0:
-                                self._debug_last_tick_log_ts = now_ts
-                                log.info(
-                                    "debug: tick idle_s=%s idle_th=%s fg=%s resting=%s paused=%s dnd=%s cont_work_s=%s",
-                                    idle,
-                                    idle_th,
-                                    fg_short,
-                                    is_resting,
-                                    bool(self.state.is_paused),
-                                    bool(self.state.is_dnd),
-                                    int(self._cont_work_s),
-                                )
+                sec_add = 0
+                with self._lock:
+                    countable = bool(
+                        screen_active
+                        and not self.state.is_paused
+                        and not self.state.force_idle
+                        and not self.state.auto_idle
+                        and not self._is_resting
+                        and fg_short
+                        and not self.is_blacklisted(fg_short)
+                    )
+                    # 恢复操作的第一拍只建立新基线，锁屏、休息等间隙不会归给新前台。
+                    if countable and self._last_tick_countable and observed_interval:
+                        self._tick_accum += delta
+                        whole_seconds = int(self._tick_accum)
+                        self._tick_accum -= whole_seconds
+                        sec_add = min(whole_seconds, 5)
+                    else:
+                        self._tick_accum = 0.0
+                    self._last_tick_countable = countable
 
-                        if (not is_resting) and fg_short and not self.is_blacklisted(fg_short):
-                            if int(sec_add) > 0:
-                                self.repo.add_usage(UsageDelta(app_short=fg_short, seconds=int(sec_add), utc_ts=now_utc))
-                                self._last_count_app = fg_short
+                    if sec_add:
+                        self.repo.add_usage(UsageDelta(app_short=fg_short, seconds=sec_add, utc_ts=now_utc))
+                        self._cont_work_s += sec_add
+                        threshold_s = int(getattr(self.cfg, "reminder_work_minutes", 20) or 20) * 60
+                        elapsed = self._cont_work_s - self._rest_ack_work_s
+                        if not self._rest_due and threshold_s > 0 and elapsed >= threshold_s:
+                            log.info(
+                                "rest: due reached cont_work_s=%s ack=%s thr_s=%s",
+                                self._cont_work_s,
+                                self._rest_ack_work_s,
+                                threshold_s,
+                            )
+                            self._rest_notified = False
+                            self._rest_snooze_until = 0.0
+                            self._rest_next_prompt_work_s = 0
+                            self._rest_prompt_acknowledged = False
+                            self._rest_due = True
+                if sec_add:
+                    self._maybe_record_domain(fg_short, sec_add, now_utc)
 
-                                # 浏览器 domain 采集（与黑名单/休息门控天然一致，仅实际计时时记录）
-                                self._maybe_record_domain(fg_short, int(sec_add), now_utc)
-
-                                # only count when there is a real foreground app
-                                with self._lock:
-                                    self._cont_work_s += int(sec_add)
-
-                                    thr = int(getattr(self.cfg, "reminder_work_minutes", 20) or 20) * 60
-                                    elapsed = int(self._cont_work_s) - int(self._rest_ack_work_s)
-                                    if thr > 0 and elapsed >= thr:
-                                        if not self._rest_due:
-                                            log.info(
-                                                "rest: due reached cont_work_s=%s ack=%s thr_s=%s work_min=%s",
-                                                self._cont_work_s,
-                                                self._rest_ack_work_s,
-                                                thr,
-                                                getattr(self.cfg, "reminder_work_minutes", None),
-                                            )
-                                            # 进入需要休息：只在首次 due 触发时重置状态
-                                            self._rest_notified = False
-                                            self._rest_snooze_until = 0.0
-                                            self._rest_next_prompt_work_s = 0
-                                            self._rest_prompt_acknowledged = False
-                                            self._rest_due = True
-                        elif self.is_debug_notify() and (not fg_short):
-                            log.info("debug: tick skip usage (no fg app)")
-
-                # 2) 自动完成休息：只有“有效屏幕活动”确实停止够久才结算。自动勿扰期间
-                # 即便键鼠 idle 很大也仍在看视频/玩游戏，不能把这段时间当成休息。
-                rested_idle_th = max(int(idle_th), rest_s_cfg)
+                # 已知空闲或断开持续足够久才结算休息。输入探针失败只冻结计时。
                 if screen_active:
                     self._rested_settled = False
                 # 诊断（吃 --debug / EYECARE_DEBUG）：把离开期间的真实 idle 读数与各 flag 打出来，
@@ -1360,18 +1238,17 @@ class AppController:
                             self._auto_settle_diag_ts = _now_diag
                             log.info(
                                 "debug: auto-settle eval idle=%s prev_idle=%s idle_th=%s rested_th=%s settled=%s dnd=%s force_idle=%s paused=%s resting=%s",
-                                idle, prev_idle, idle_th, rested_idle_th,
+                                idle, prev_idle, idle_th, rested_gap_th,
                                 self._rested_settled, self.state.is_dnd,
                                 self.state.force_idle, self.state.is_paused, self._is_resting,
                             )
                     except Exception:
                         pass
-                if rested_idle_th > 0 and (not screen_active) and idle >= rested_idle_th and not self._rested_settled:
-                    # 显式勿扰仍不跨模式自动结算；但锁屏/远程断开是比模式更强的无人使用
-                    # 证据，必须结算，否则重连后会继承断开前的到期提醒。
-                    can_settle = (not self.state.is_dnd) or (not session_interactive)
-                    if (not self.state.is_paused) and (not self.state.force_idle) and can_settle:
-                        self.rest_complete()
+                if not screen_active and idle >= rested_gap_th and not self._rested_settled:
+                    # 手动勿扰保留原有结算语义。锁屏和断开仍会结算。
+                    can_settle = self.state.dnd_reason != "manual" or not session_interactive
+                    if can_settle and not (self.state.is_paused or self.state.force_idle or self._is_resting):
+                        self.rest_complete(recheck_idle=False)
                         self._rested_settled = True
 
                 now = time.monotonic()
