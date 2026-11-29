@@ -14,13 +14,18 @@ from .portable_release import (ROOT, OUT, VERSION, build_runtime, build_source,
 from eye_care.source_update import BOOT, REPO, github_asset, tree_manifest
 
 
+WORKFLOW = "source-release.yml"
+WORKFLOW_URL = f"https://github.com/{REPO}/actions/workflows/{WORKFLOW}"
+
+
 def git(*args):
-    return subprocess.check_output(["git", *args], cwd=ROOT, text=True, encoding="utf-8").strip()
+    return subprocess.check_output(["git", *args], cwd=ROOT, text=True, encoding="utf-8", timeout=60).strip()
 
 
-def gh(*args, optional=False):
+def gh(*args, optional=False, timeout=None):
     cmd = ["gh", *args]
-    result = subprocess.run(cmd, cwd=ROOT, capture_output=True, encoding="utf-8", errors="replace")
+    result = subprocess.run(cmd, cwd=ROOT, capture_output=True, encoding="utf-8", errors="replace",
+                            timeout=timeout)
     if result.returncode:
         message = result.stderr.strip()
         if optional and ("HTTP 404" in message or "release not found" in message.lower()):
@@ -35,7 +40,7 @@ def check_version(version):
 
 
 def suggested_version(current):
-    latest = gh("api", f"repos/{REPO}/releases/latest", optional=True)
+    latest = gh("api", f"repos/{REPO}/releases/latest", optional=True, timeout=60)
     version = str(json.loads(latest)["tag_name"]).removeprefix("v") if latest else ""
     if VERSION.fullmatch(version):
         major, minor, patch = map(int, version.split("."))
@@ -45,17 +50,32 @@ def suggested_version(current):
 
 def publish(version):
     check_version(version)
+    print("检查本地待发布的提交…", flush=True)
     if git("status", "--porcelain"):
         raise ValueError("请先提交并推送要发布的修改，然后重新选择发布。")
     branch = git("branch", "--show-current")
     commit = git("rev-parse", "HEAD")
+    print(f"核对 GitHub 分支 {branch} 的提交 {commit[:12]}…", flush=True)
     ref = git("ls-remote", "--heads", f"https://github.com/{REPO}.git", "refs/heads/"+branch)
     if not branch or not ref or ref.split()[0] != commit:
         raise ValueError("这个提交尚未推到 GitHub 对应分支，请先推送。")
-    out = gh("workflow", "run", "source-release.yml", "--repo", REPO, "--ref", branch,
-             "-f", "version="+version, "-f", "commit="+commit)
-    print(out or "已提交发布任务。")
-    print(f"发布进度：https://github.com/{REPO}/actions/workflows/source-release.yml")
+    print(f"向 GitHub Actions 提交 v{version} 发布任务…", flush=True)
+    out = gh("workflow", "run", WORKFLOW, "--repo", REPO, "--ref", branch,
+             "-f", "version="+version, "-f", "commit="+commit, timeout=60)
+    match = re.search(rf"https://github\.com/{re.escape(REPO)}/actions/runs/(\d+)", out, re.IGNORECASE)
+    print(out or "已提交发布任务。", flush=True)
+    if not match:
+        print(f"发布任务列表及日志：{WORKFLOW_URL}", flush=True)
+        return
+    run_url = match[0]
+    print(f"本次后台任务及完整日志：{run_url}", flush=True)
+    print("正在跟随 GitHub Actions 的任务进度…", flush=True)
+    try:
+        subprocess.run(["gh", "run", "watch", match[1], "--repo", REPO, "--exit-status", "--interval", "5"],
+                       cwd=ROOT, check=True, timeout=1800)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(f"发布任务已提交，终端未能确认成功。请在 GitHub 查看最终状态：{run_url}") from exc
+    print(f"v{version} 已发布：https://github.com/{REPO}/releases/tag/v{version}", flush=True)
 
 
 def check_candidate(source, runtime_zip, version):
@@ -88,6 +108,7 @@ def ci_release(version, commit):
     if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("GITHUB_REPOSITORY", "").lower() != REPO.lower():
         raise ValueError("正式发布由本项目的 GitHub Actions 执行")
     tag = "v" + version
+    print(f"检查版本和标签：{tag}，提交 {commit[:12]}…", flush=True)
     if gh("api", f"repos/{REPO}/releases/tags/{tag}", optional=True) is not None:
         raise ValueError("这个正式版本已经发布")
     latest = gh("api", f"repos/{REPO}/releases/latest", optional=True)
@@ -102,19 +123,25 @@ def ci_release(version, commit):
     key = fingerprint()
     rtag = "runtime-" + key
     runtime = OUT / runtime_name(key)
+    print(f"查找便携运行库：{key}…", flush=True)
     rmeta = gh("api", f"repos/{REPO}/releases/tags/{rtag}", optional=True)
     if rmeta:
         expected = github_asset(json.loads(rmeta), rtag, runtime.name)["asset_sha256"]
         if not runtime.is_file() or sha(runtime) != expected:
+            print("从 GitHub 下载已发布的便携运行库…", flush=True)
             gh("release", "download", rtag, "--repo", REPO, "--pattern", runtime.name, "--dir", str(OUT), "--clobber")
         if sha(runtime) != expected:
             raise ValueError("已发布的运行库校验失败")
     else:
+        print("制作新版便携运行库…", flush=True)
         build_runtime()
+    print("验证源码包与便携运行库能否一起启动…", flush=True)
     check_candidate(source, runtime, version)
     if not rmeta:
+        print("上传便携运行库…", flush=True)
         gh("release", "create", rtag, str(runtime), "--repo", REPO, "--target", commit, "--prerelease",
            "--latest=false", "--title", "Windows 运行库 "+key, "--notes", "由 EyE Care 在需要时自动下载。")
+    print(f"上传源码更新包并发布 {tag}…", flush=True)
     gh("release", "create", tag, str(source), "--repo", REPO, "--target", commit, "--latest",
        "--title", "EyE Care "+tag, "--generate-notes")
     print(f"https://github.com/{REPO}/releases/tag/{tag}")

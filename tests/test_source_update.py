@@ -1,9 +1,12 @@
+from contextlib import redirect_stdout
+import io
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from eye_care.source_update import WEB, SourceUpdateService, UpdateError, github_asset, source_name
+from scripts.release import publish_source
 
 
 class SourceReleaseTests(unittest.TestCase):
@@ -31,3 +34,38 @@ class SourceReleaseTests(unittest.TestCase):
                                        (self.release("1.4.1"), True)):
                 with patch.object(service, "_request_json", return_value=response):
                     self.assertEqual(service.check_update(force=True)["downloadable"], expected)
+
+
+class PublishProgressTests(unittest.TestCase):
+    def test_follows_the_run_returned_by_github_cli(self):
+        commit = "a" * 40
+        run_url = f"https://github.com/{publish_source.REPO}/actions/runs/42"
+        output = io.StringIO()
+        with (
+            patch.object(publish_source, "git", side_effect=["", "main", commit, commit + "\trefs/heads/main"]),
+            patch.object(publish_source, "gh", return_value=run_url) as dispatch,
+            patch.object(publish_source.subprocess, "run") as watch,
+            redirect_stdout(output),
+        ):
+            publish_source.publish("1.4.1")
+        dispatch.assert_called_once()
+        watch.assert_called_once_with(
+            ["gh", "run", "watch", "42", "--repo", publish_source.REPO, "--exit-status", "--interval", "5"],
+            cwd=publish_source.ROOT, check=True, timeout=1800,
+        )
+        self.assertIn(run_url, output.getvalue())
+        self.assertIn("v1.4.1 已发布", output.getvalue())
+
+    def test_prints_workflow_link_when_cli_does_not_return_a_run_url(self):
+        commit = "a" * 40
+        output = io.StringIO()
+        with (
+            patch.object(publish_source, "git", side_effect=["", "main", commit, commit + "\trefs/heads/main"]),
+            patch.object(publish_source, "gh", return_value=""),
+            patch.object(publish_source.subprocess, "run") as watch,
+            redirect_stdout(output),
+        ):
+            publish_source.publish("1.4.1")
+        watch.assert_not_called()
+        self.assertIn(publish_source.WORKFLOW_URL, output.getvalue())
+        self.assertNotIn("v1.4.1 已发布", output.getvalue())

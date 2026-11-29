@@ -38,4 +38,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_VERSION: ${{ inputs.version }}
           RELEASE_COMMIT: ${{ inputs.commit }}
-        run: python -B -X utf8 -m scripts.release.publish_source "$env:RELEASE_VERSION" "$env:RELEASE_COMMIT"
+        run: python -B -X utf8 -u -m scripts.release.publish_source "$env:RELEASE_VERSION" "$env:RELEASE_COMMIT"

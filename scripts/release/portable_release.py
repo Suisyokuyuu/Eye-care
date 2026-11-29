@@ -18,13 +18,13 @@ sys.path.insert(0, str(ROOT))
 from eye_care.portable import VERSION
 from eye_care.source_update import REPO, runtime_name, source_name, source_file, tree_manifest
 from eye_care.version import APP_VERSION
-from scripts.release.package_release import create_archive
-from scripts.release.verify_release import verify_archive
+from scripts.release.package_release import package_name, write_manifest
 from scripts.release.check_packaged_startup import verify_startup
 from scripts.release.sync_version import replace_app_version
 
 DIST = ROOT / "dist"
 OUT = DIST / "source-releases"
+WINDOWS_OUTPUT = ROOT / "outputs"
 LOCK = Path(__file__).with_name("runtime-lock.json")
 PYPI_FILES = "https://files.pythonhosted.org/packages/"
 ALIYUN_PYPI_FILES = "https://mirrors.aliyun.com/pypi/packages/"
@@ -40,7 +40,7 @@ def sha(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
-def zip_tree(folder, target, *, runtime=False):
+def zip_tree(folder, target):
     target.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=target.parent, delete=False, suffix=".tmp") as f:
         tmp = Path(f.name)
@@ -48,11 +48,9 @@ def zip_tree(folder, target, *, runtime=False):
         with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=5) as z:
             for path in sorted(folder.rglob("*")):
                 rel = path.relative_to(folder).as_posix()
-                if runtime and rel.startswith(("Lib/site-packages/bin/", "Lib/site-packages/Scripts/")):
-                    continue
                 if path.is_file():
                     # Rebuilding a release from the same commit yields the same source asset.
-                    info = zipfile.ZipInfo(path.relative_to(folder).as_posix(), (2020, 1, 1, 0, 0, 0))
+                    info = zipfile.ZipInfo(rel, (2020, 1, 1, 0, 0, 0))
                     info.compress_type = zipfile.ZIP_DEFLATED
                     with path.open("rb") as src, z.open(info, "w") as out:
                         shutil.copyfileobj(src, out, length=1024*1024)
@@ -169,46 +167,58 @@ def downloaded(item):
         tmp.unlink(missing_ok=True)
 
 
-def build_runtime():
+def _install_runtime(root, runtime):
     lock = json.loads(LOCK.read_text("utf-8"))
     if os.name != "nt" or sys.version_info[:2] != tuple(map(int, lock["python"].split(".")[:2])) or sys.maxsize < 2**32:
         raise RuntimeError("制作运行库需要 Windows x64 和匹配的 Python 3.14")
+    root.mkdir(parents=True, exist_ok=True)
+    print("准备便携 Python…", flush=True)
+    with zipfile.ZipFile(downloaded(lock["embed"])) as z:
+        z.extractall(root)
+    libs = root / "Lib/site-packages"
+    wheels = []
+    wheel_count = len(lock["wheels"])
+    for index, item in enumerate(lock["wheels"], 1):
+        print(f"准备依赖 {index}/{wheel_count}：{item['file']}", flush=True)
+        wheels.append(downloaded(item))
+    print("安装已校验的依赖…", flush=True)
+    with tempfile.TemporaryDirectory(dir=root.parent) as settings:
+        requirements = Path(settings) / "requirements.txt"
+        lines = []
+        for wheel, item in zip(wheels, lock["wheels"]):
+            package, version, _ = wheel.name.split("-", 2)
+            lines.append(f"{package}=={version} --hash=sha256:{item['sha256']}")
+        requirements.write_text("\n".join(lines), encoding="ascii")
+        subprocess.run([sys.executable, "-m", "pip", "--isolated", "install", "--disable-pip-version-check",
+                        "--no-index", "--no-deps", "--no-compile", "--require-hashes", "--find-links",
+                        str(wheels[0].parent), "--target", str(libs), "-r", str(requirements)], check=True)
+    for name in ("bin", "Scripts"):
+        commands = libs / name
+        if commands.is_dir():
+            if commands.resolve() != libs.resolve() / name:
+                raise RuntimeError(f"便携运行库的命令目录指向其他位置：{commands}")
+            shutil.rmtree(commands)
+    for dll in (libs / "pywin32_system32").glob("*.dll"):
+        shutil.copy2(dll, root / dll.name)
+    pth = next(root.glob("python*._pth"))
+    pth.write_text(pth.name.replace("._pth", ".zip") + "\n.\nLib/site-packages\nLib/site-packages/win32\n"
+                   "Lib/site-packages/win32/lib\nLib/site-packages/Pythonwin\nimport site\n", encoding="ascii")
+    (root / "runtime-id.txt").write_text(runtime, encoding="ascii")
+    print("检查便携运行库能否加载依赖…", flush=True)
+    subprocess.run([str(root/"python.exe"), "-I", "-B", "-c",
+                    "from PySide6 import QtQuick, QtQuickControls2; import yaml,psutil,win32crypt,comtypes.client; from PIL import Image"],
+                   cwd=root, check=True)
+
+
+def build_runtime():
     OUT.mkdir(parents=True, exist_ok=True)
-    target = OUT / runtime_name(fingerprint())
+    runtime = fingerprint()
+    target = OUT / runtime_name(runtime)
     with tempfile.TemporaryDirectory(dir=OUT) as tmp:
         root = Path(tmp)
-        print("准备便携 Python…", flush=True)
-        with zipfile.ZipFile(downloaded(lock["embed"])) as z:
-            z.extractall(root)
-        libs = root / "Lib/site-packages"
-        wheels = []
-        wheel_count = len(lock["wheels"])
-        for index, item in enumerate(lock["wheels"], 1):
-            print(f"准备依赖 {index}/{wheel_count}：{item['file']}", flush=True)
-            wheels.append(downloaded(item))
-        print("安装已校验的依赖…", flush=True)
-        with tempfile.TemporaryDirectory(dir=OUT) as settings:
-            requirements = Path(settings) / "requirements.txt"
-            lines = []
-            for wheel, item in zip(wheels, lock["wheels"]):
-                package, version, _ = wheel.name.split("-", 2)
-                lines.append(f"{package}=={version} --hash=sha256:{item['sha256']}")
-            requirements.write_text("\n".join(lines), encoding="ascii")
-            subprocess.run([sys.executable, "-m", "pip", "--isolated", "install", "--disable-pip-version-check",
-                            "--no-index", "--no-deps", "--no-compile", "--require-hashes", "--find-links",
-                            str(wheels[0].parent), "--target", str(libs), "-r", str(requirements)], check=True)
-        for dll in (libs / "pywin32_system32").glob("*.dll"):
-            shutil.copy2(dll, root / dll.name)
-        pth = next(root.glob("python*._pth"))
-        pth.write_text(pth.name.replace("._pth", ".zip") + "\n.\nLib/site-packages\nLib/site-packages/win32\n"
-                       "Lib/site-packages/win32/lib\nLib/site-packages/Pythonwin\nimport site\n", encoding="ascii")
-        (root / "runtime-id.txt").write_text(fingerprint(), encoding="ascii")
-        print("检查便携运行库能否加载依赖…", flush=True)
-        subprocess.run([str(root/"python.exe"), "-I", "-B", "-c",
-                        "from PySide6 import QtQuick, QtQuickControls2; import yaml,psutil,win32crypt,comtypes.client; from PIL import Image"],
-                       cwd=root, check=True)
+        _install_runtime(root, runtime)
         print(f"压缩便携运行库：{target.name}", flush=True)
-        zip_tree(root, target, runtime=True)
+        zip_tree(root, target)
     return target
 
 
@@ -222,45 +232,46 @@ def build_windows(version):
         app = folder / "versions" / version
         runtime = fingerprint()
         libs = folder / "runtime" / runtime
-        print(f"[1/7] 收集 {version} 的源码和资源…", flush=True)
+        print(f"[1/6] 收集 {version} 的源码和资源…", flush=True)
         collect_source(app, version, public_root=folder)
         runtime_zip = OUT / runtime_name(runtime)
-        print("[2/7] 准备便携运行库…", flush=True)
-        if not runtime_zip.is_file():
-            runtime_zip = build_runtime()
+        print("[2/6] 准备便携运行库…", flush=True)
+        if runtime_zip.is_file():
+            print(f"解压本地运行库：{runtime_zip.name}", flush=True)
+            with zipfile.ZipFile(runtime_zip) as z:
+                z.extractall(libs)
         else:
-            print(f"使用本地运行库：{runtime_zip.name}", flush=True)
-        print("解压便携运行库…", flush=True)
-        with zipfile.ZipFile(runtime_zip) as z:
-            z.extractall(libs)
+            _install_runtime(libs, runtime)
         (folder / "current.txt").write_text(version, encoding="ascii")
         csc = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
         exe = folder / "EyE Care.exe"
-        print("[3/7] 编译 Windows 启动器…", flush=True)
+        print("[3/6] 编译 Windows 启动器…", flush=True)
         subprocess.run([str(csc), "/nologo", "/target:winexe", "/platform:x64", "/optimize+",
                         "/reference:System.Windows.Forms.dll", "/utf8output", "/codepage:65001",
                         "/win32icon:"+str(folder/"docs/picture/icon.ico"), "/out:"+str(exe),
                         str(Path(__file__).with_name("Launcher.cs"))], check=True)
         shutil.copy2(exe, folder / "EyE Care Updater.exe")
-        print("[4/7] 生成文件清单、压缩完整 ZIP 并计算 SHA-256…", flush=True)
-        archive, checksum = create_archive(folder, work, version)
-        print("[5/7] 校验完整 ZIP 内容…", flush=True)
-        verify_archive(archive)
-        install_dir = DIST / folder.name
-        occupied = install_dir.exists()
-        print("[6/7] 验证打包后的程序启动…", flush=True)
+        print("[4/6] 生成程序文件清单…", flush=True)
+        write_manifest(folder, version)
+        print("[5/6] 验证程序能否启动…", flush=True)
         verify_startup(folder)
-        print("[7/7] 保存完整包和校验文件…", flush=True)
-        if not occupied:
-            folder.rename(install_dir)
-        os.replace(archive, DIST / archive.name)
-        os.replace(checksum, DIST / checksum.name)
-    if occupied:
-        print(f"已有程序目录保留在 {install_dir}。本次的新程序在 ZIP 中。")
-    else:
-        print("入口 EXE：", install_dir / exe.name, sep="\n")
-    print("完整 ZIP 和校验文件：", DIST / archive.name, DIST / checksum.name, sep="\n")
-    return DIST / archive.name
+        print("[6/6] 保存 Windows 程序文件夹…", flush=True)
+        WINDOWS_OUTPUT.mkdir(parents=True, exist_ok=True)
+        name = Path(package_name(version)).stem
+        index = 1
+        while True:
+            install_dir = WINDOWS_OUTPUT / (name if index == 1 else f"{name}-{index}")
+            if not os.path.lexists(install_dir):
+                try:
+                    folder.rename(install_dir)
+                except FileExistsError:
+                    pass
+                else:
+                    break
+            index += 1
+    print(f"Windows 程序文件夹：{install_dir}")
+    print(f"启动入口：{install_dir / exe.name}")
+    return install_dir
 
 
 def main():

@@ -1,4 +1,4 @@
-"""Compatibility entry point for building the full Windows package."""
+"""Compatibility entry point for building the Windows application folder."""
 from pathlib import Path
 import sys
 

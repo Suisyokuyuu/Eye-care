@@ -56,7 +56,7 @@ def interactive():
         if sys.stdin.isatty() and sys.stdout.isatty():
             os.system("cls" if os.name == "nt" else "clear")
         print(f"EyE Care · 版本与发布    当前源码版本 {sync_version.read_app_version()}\n")
-        print("1  制作完整 Windows 包")
+        print("1  生成 Windows 程序文件夹")
         print("2  制作源码更新包")
         print("3  发布稳定版到 GitHub")
         print("4  修改本地版本号")
@@ -68,6 +68,8 @@ def interactive():
                 return
             if choice in ("1", "2", "3"):
                 current = sync_version.read_app_version()
+                if choice == "3":
+                    print("读取 GitHub 最新稳定版本…", flush=True)
                 default = publish_source.suggested_version(current) if choice == "3" else current
                 version = input(f"版本号（回车使用 {default}）：").strip() or default
                 publish_source.check_version(version)

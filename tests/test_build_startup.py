@@ -6,6 +6,7 @@ import os
 import subprocess
 import tempfile
 import unittest
+import zipfile
 from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
@@ -79,6 +80,59 @@ class BuildDownloadTests(unittest.TestCase):
 
 
 class BuildStartupTests(unittest.TestCase):
+    def test_windows_build_only_outputs_versioned_application_folders(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            output = root / "outputs"
+            dist = root / "dist"
+            runtime_archives = dist / "source-releases"
+            runtime = "a" * 16
+
+            def collect(app, version, *, public_root):
+                app.mkdir(parents=True)
+                (app / "main.py").write_text("# fixture", encoding="utf-8")
+
+            def install(libs, runtime_id):
+                libs.mkdir(parents=True)
+                (libs / "pythonw.exe").write_bytes(b"assembled runtime")
+
+            def compile_launcher(args, *, check):
+                output_arg = next(arg for arg in args if arg.startswith("/out:"))
+                Path(output_arg.removeprefix("/out:")).write_bytes(b"launcher")
+
+            with (
+                patch.object(portable_release, "DIST", dist),
+                patch.object(portable_release, "OUT", runtime_archives),
+                patch.object(portable_release, "WINDOWS_OUTPUT", output),
+                patch.object(portable_release, "fingerprint", return_value=runtime),
+                patch.object(portable_release, "collect_source", side_effect=collect),
+                patch.object(portable_release, "_install_runtime", side_effect=install) as install_runtime,
+                patch.object(portable_release.subprocess, "run", side_effect=compile_launcher),
+                patch.object(portable_release, "verify_startup") as verify_startup,
+                patch.dict(os.environ, {"WINDIR": str(root / "Windows")}),
+                redirect_stdout(io.StringIO()),
+            ):
+                first = build_windows("1.4.1")
+                self.assertEqual(list(dist.iterdir()), [])
+                runtime_archives.mkdir()
+                archive = runtime_archives / portable_release.runtime_name(runtime)
+                with zipfile.ZipFile(archive, "w") as bundle:
+                    bundle.writestr("pythonw.exe", b"cached runtime")
+                second = build_windows("1.4.1")
+
+            self.assertEqual(first, output / "EyE-Care-1.4.1-Windows-x64")
+            self.assertEqual(second, output / "EyE-Care-1.4.1-Windows-x64-2")
+            self.assertEqual(set(output.iterdir()), {first, second})
+            self.assertEqual(list(dist.rglob("*.zip")), [archive])
+            self.assertEqual(list(root.rglob("*.sha256")), [])
+            for folder in (first, second):
+                self.assertTrue((folder / "EyE Care.exe").is_file())
+                self.assertTrue((folder / "update-manifest.json").is_file())
+            self.assertEqual((first / "runtime" / runtime / "pythonw.exe").read_bytes(), b"assembled runtime")
+            self.assertEqual((second / "runtime" / runtime / "pythonw.exe").read_bytes(), b"cached runtime")
+            install_runtime.assert_called_once()
+            self.assertEqual(verify_startup.call_count, 2)
+
     def test_failed_windows_build_leaves_previous_package_and_live_data_intact(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
