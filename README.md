@@ -6,7 +6,7 @@ Windows 10/11 护眼提醒与使用时长统计工具。
 
 ## 安装与更新
 
-从 [Windows 下载页](https://github.com/Suisyokuyuu/Eye-care/releases/tag/latest) 下载完整 ZIP，解压后双击 `EyE Care.exe`。软件自带 Python 和运行库。
+从 [Windows 下载页](https://github.com/Suisyokuyuu/Eye-care/releases/latest) 下载完整 ZIP，解压后双击 `EyE Care.exe`。软件自带 Python 和运行库。
 
 已安装的用户可在工具栏点击“检查更新”，下载完毕后选择“立即重启升级”。从 1.4.0 起，平时只需下载新版源码；运行库变化时，软件会一起下载对应版本。
 
@@ -85,6 +85,6 @@ Notion 同步每日总时长、所有分类的时长、休息次数，以及按�
 
 本地使用 Windows x64 和 Python 3.14，运行 `scripts\dev\install_deps.bat` 安装依赖，再运行 `python main.py`。
 
-双击根目录的 `menu.bat`，选 **1 制作 Windows ZIP** 在本地生成安装包，或选 **2 一键发布源码更新到 GitHub** 发布应用内更新。完整流程见[开发与发布说明](docs/development.md)。
+双击根目录的 `menu.bat`，选 **1 打包**，在本地同时生成完整 Windows ZIP、校验文件和自动更新源码包。按菜单提示在 GitHub 手动上传附件。完整流程见[开发与发布说明](docs/development.md)。
 
 许可证：[MIT](LICENSE)。

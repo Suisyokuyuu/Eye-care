@@ -80,6 +80,45 @@ class BuildDownloadTests(unittest.TestCase):
 
 
 class BuildStartupTests(unittest.TestCase):
+    def test_combined_build_publishes_matching_packages_and_reminds_about_release(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = Path(tmp).resolve() / "dist"
+            output = io.StringIO()
+            version = "1.4.2"
+            source_name = f"EyE-Care-{version}-source.zip"
+            windows_name = f"EyE-Care-{version}-Windows-x64.zip"
+            checksum_name = windows_name + ".sha256"
+            manifest = {"files": {"main.py": "same-app-file"}}
+
+            def source_build(requested_version, *, output_dir):
+                self.assertEqual(requested_version, version)
+                output_dir.mkdir(parents=True)
+                path = output_dir / source_name
+                with zipfile.ZipFile(path, "w") as bundle:
+                    bundle.writestr("source-manifest.json", json.dumps(manifest))
+                return path
+
+            def windows_build(requested_version, *, output_dir):
+                self.assertEqual(requested_version, version)
+                path = output_dir / windows_name
+                with zipfile.ZipFile(path, "w") as bundle:
+                    bundle.writestr(f"EyE Care/versions/{version}/source-manifest.json", json.dumps(manifest))
+                (output_dir / checksum_name).write_text("fixture", encoding="ascii")
+                return path
+
+            with (
+                patch.object(portable_release, "DIST", dist),
+                patch.object(portable_release, "build_source", side_effect=source_build),
+                patch.object(portable_release, "build_windows", side_effect=windows_build),
+                redirect_stdout(output),
+            ):
+                path = portable_release.build_release(version)
+            self.assertEqual(path, dist / f"v{version}")
+            self.assertEqual({file.name for file in path.iterdir()}, {source_name, windows_name, checksum_name})
+            self.assertEqual(list(dist.iterdir()), [path])
+            self.assertIn(f"标签使用 v{version}", output.getvalue())
+            self.assertIn("同一个 GitHub Release", output.getvalue())
+
     def test_windows_build_outputs_zip_and_checksum_with_or_without_runtime_cache(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

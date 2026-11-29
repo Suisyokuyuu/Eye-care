@@ -99,12 +99,13 @@ def collect_source(folder, version, *, public_root=None):
     tree_manifest(folder, version)
 
 
-def build_source(version):
-    OUT.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=OUT) as tmp:
+def build_source(version, *, output_dir=None):
+    output = OUT if output_dir is None else Path(output_dir)
+    output.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output) as tmp:
         print(f"收集 {version} 的源码和资源…", flush=True)
         collect_source(Path(tmp), version)
-        target = OUT / source_name(version)
+        target = output / source_name(version)
         print(f"压缩源码更新包：{target.name}", flush=True)
         zip_tree(Path(tmp), target)
     return target
@@ -222,7 +223,7 @@ def build_runtime():
     return target
 
 
-def build_windows(version):
+def build_windows(version, *, output_dir=None):
     if not VERSION.fullmatch(version):
         raise ValueError("版本号请使用三段数字，例如 1.4.1")
     DIST.mkdir(parents=True, exist_ok=True)
@@ -257,11 +258,58 @@ def build_windows(version):
         verify_archive(archive)
         verify_startup(folder)
         print("[6/6] 保存 ZIP 和校验文件…", flush=True)
-        os.replace(archive, DIST / archive.name)
-        os.replace(checksum, DIST / checksum.name)
-    print(f"Windows ZIP：{DIST / archive.name}", flush=True)
-    print(f"SHA-256：{DIST / checksum.name}", flush=True)
-    return DIST / archive.name
+        output = DIST if output_dir is None else Path(output_dir)
+        output.mkdir(parents=True, exist_ok=True)
+        os.replace(archive, output / archive.name)
+        os.replace(checksum, output / checksum.name)
+    if output_dir is None:
+        print(f"Windows ZIP：{output / archive.name}", flush=True)
+        print(f"SHA-256：{output / checksum.name}", flush=True)
+    return output / archive.name
+
+
+def _app_file_hashes(archive, manifest_path):
+    with zipfile.ZipFile(archive) as bundle:
+        manifest = json.loads(bundle.read(manifest_path))
+    return {
+        name: digest for name, digest in manifest["files"].items()
+        if name.startswith("eye_care/") or name in {"main.py", "updater_main.py", "runtime-id.txt"}
+    }
+
+
+def build_release(version):
+    """Create the Windows and source ZIPs together before returning a release folder."""
+    if not VERSION.fullmatch(version):
+        raise ValueError("版本号请使用三段数字，例如 1.4.2")
+    if DIST.resolve() != DIST:
+        raise ValueError("dist 必须是项目内的本地目录。")
+    DIST.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".release-", dir=DIST) as tmp:
+        staged = Path(tmp) / "files"
+        source = build_source(version, output_dir=staged)
+        windows = build_windows(version, output_dir=staged)
+        if _app_file_hashes(source, "source-manifest.json") != _app_file_hashes(
+            windows, f"EyE Care/versions/{version}/source-manifest.json",
+        ):
+            raise RuntimeError("打包期间应用文件发生变化，请保存修改后重新制作两个包。")
+
+        index = 1
+        while True:
+            target = DIST / (f"v{version}" if index == 1 else f"v{version}-{index}")
+            if not os.path.lexists(target):
+                try:
+                    staged.rename(target)
+                except FileExistsError:
+                    pass
+                else:
+                    break
+            index += 1
+
+    print(f"打包完成：{target}", flush=True)
+    print(f"请手动将以下三个文件上传到同一个 GitHub Release 的 Assets，标签使用 v{version}，并设为最新稳定版。")
+    for name in (windows.name, windows.name + ".sha256", source.name):
+        print(f"  {name}")
+    return target
 
 
 def main():
