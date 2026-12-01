@@ -12,7 +12,7 @@ Item {
     required property var bridge // 宿主注入 RightPanelBridge（required：子绑定求值前已就位，避免瞬时 null）
     property var backdrop: null
     property real tintOpacity: 0.68
-    signal restRequested()       // 「立刻休息」点击 → 宿主接 showRestOverlay
+    signal restRequested()       // 「立刻休息」点击 → 宿主启动休息
 
     property string highlightKey: ""    // 外部联动高亮（app 名；宿主把左右栏串起来）
     signal highlight(string key)        // 本栏 hover（柱状图）外发，""=离开

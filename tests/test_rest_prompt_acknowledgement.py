@@ -31,7 +31,6 @@ def _controller(
     controller._rest_next_prompt_work_s = 0
     controller._rest_prompt_acknowledged = False
     controller._is_resting = False
-    controller._rest_blocked_last = False
     controller._rest_block_reason_last = ""
 
     controller._ensure_app_paths_loaded = lambda timeout=2.0: None
@@ -267,6 +266,38 @@ class RestPromptAcknowledgementTests(unittest.TestCase):
         controller._reconcile_auto_dnd(auto_app="", auto_fullscreen=False)
 
         self.assertTrue(_rest_state(controller)["should_prompt"])
+
+    def test_shorter_interval_recalculates_from_last_dismissal(self) -> None:
+        controller = _controller(work_s=1220)
+        controller.dismiss_rest_prompt()
+
+        controller.cfg.reminder_work_minutes = 5
+        controller.on_config_updated()
+
+        controller._cont_work_s = 1519
+        self.assertFalse(_rest_state(controller)["should_prompt"])
+        controller._cont_work_s = 1520
+        self.assertTrue(_rest_state(controller)["should_prompt"])
+
+    def test_longer_interval_reapplies_to_a_due_unhandled_repeat(self) -> None:
+        controller = _controller(work_s=1200)
+        controller.rest_snooze()
+        controller._cont_work_s = 2400
+        self.assertTrue(_rest_state(controller)["should_prompt"])
+
+        controller.cfg.reminder_work_minutes = 30
+        self.assertFalse(_rest_state(controller)["should_prompt"])
+        controller.on_config_updated()
+
+        self.assertFalse(_rest_state(controller)["should_prompt"])
+        controller._cont_work_s = 3000
+        self.assertTrue(_rest_state(controller)["should_prompt"])
+
+    def test_reminder_status_does_not_read_app_paths(self) -> None:
+        controller = _controller()
+        with patch.object(controller, "_ensure_app_paths_loaded") as ensure:
+            self.assertTrue(controller.get_rest_status()["should_prompt"])
+            ensure.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@ import webbrowser
 from pathlib import Path
 
 from eye_care.api.common import API_VERSION
-from eye_care.config.models import AppConfig
+from eye_care.config.models import AppConfig, normalize_notify_mode
 from eye_care.config.store import save_config
 
 from .context import ServiceContext, ServiceError
@@ -47,6 +47,7 @@ class ConfigService:
             "startup_show_main": bool(getattr(cfg, "startup_show_main", True)),
             "startup_launch_at_login": bool(getattr(cfg, "startup_launch_at_login", False)),
             "notify_enabled": bool(getattr(cfg, "notify_enabled", True)),
+            "notify_mode": normalize_notify_mode(getattr(cfg, "notify_mode", None)),
             "notify_sound_enabled": bool(getattr(cfg, "notify_sound_enabled", True)),
             "notify_auto_hide_seconds": int(getattr(cfg, "notify_auto_hide_seconds", 20)),
             "rest_end_sound_enabled": bool(getattr(cfg, "rest_end_sound_enabled", True)),
@@ -86,6 +87,8 @@ class ConfigService:
                 log.warning("launch_at_login apply failed: %s", e)
         if "notify_enabled" in updates:
             cfg.notify_enabled = bool(updates["notify_enabled"])
+        if "notify_mode" in updates:
+            cfg.notify_mode = normalize_notify_mode(updates["notify_mode"])
         if "notify_sound_enabled" in updates:
             cfg.notify_sound_enabled = bool(updates["notify_sound_enabled"])
         if "notify_auto_hide_seconds" in updates:

@@ -2,6 +2,7 @@
 
 from datetime import datetime, timedelta
 
+from ..config.models import rest_duration_seconds
 from .context import ServiceContext
 
 
@@ -168,6 +169,7 @@ class SnapshotService:
             "fg": extra.get("fg") or "",
             "state": _state_dict(state),
             "rest": extra.get("rest") or {},
+            "rest_duration_s": rest_duration_seconds(controller.cfg),
             "hourly_usage": stats["stats_hourly"],
             "stats_total_seconds": stats["stats_total_seconds"],
             "stats_longest_focus_seconds": stats["stats_longest_focus_seconds"],
@@ -192,13 +194,7 @@ class SnapshotService:
         }
 
         rest = payload["rest"]
-        if isinstance(rest, dict):
-            payload["ui_should_prompt"] = bool(
-                rest.get("due", False)
-                and not rest.get("notified", False)
-                and not bool(getattr(state, "is_paused", False))
-                and not bool(getattr(state, "is_dnd", False))
-            )
+        payload["ui_should_prompt"] = bool(rest.get("should_prompt"))
 
         if rest.get("due") and rest.get("work_s", 0) >= rest.get("threshold_s", 0):
             payload["rest"]["suggest_rest_text"] = "建议休息"

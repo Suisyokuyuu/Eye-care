@@ -4,10 +4,7 @@
 每 250ms 刷 timeText）、到点自动完成、把「跳过本轮」动作转回调。后端业务（rest_complete /
 rest_snooze）由回调方接既有 controller，本类不碰业务——仅视图宿主 + 计时。
 
-每屏一个实例（与旧 RestOverlayWindow 一一对应）。QML 同步加载、无 channel 握手，
-故 rest_ready 恒为 True，可被 runtime_shell 的 rest 显示/关闭链原样复用。
-
-由 runtime_shell 的 _ensure_rest_overlays 在 rest_use_qml 时创建。
+每屏一个实例，QML 同步加载。
 """
 from __future__ import annotations
 
@@ -49,8 +46,8 @@ class QmlRestOverlay:
         from PySide6.QtQml import QQmlApplicationEngine
 
         self.screen_idx = int(screen_idx)
-        self.rest_ready = True          # QML 同步加载，立即就绪
         self.rest_started = False
+        self._visibility_generation = 0
         self._log = log or logging.getLogger(__name__)
         self._on_snooze = on_snooze
         self._on_complete = on_complete
@@ -87,6 +84,8 @@ class QmlRestOverlay:
         from PySide6.QtCore import QTimer
 
         self.sync_geometry()
+        self._visibility_generation += 1
+        generation = self._visibility_generation
         self.rest_started = True
         self._duration = max(1, int(duration_s or 20))
         self._end_mono = time.monotonic() + self._duration
@@ -94,7 +93,7 @@ class QmlRestOverlay:
         self._win.setProperty("timeText", self._fmt(self._duration))
         self._win.setVisible(True)
         self._apply_acrylic()
-        QTimer.singleShot(0, lambda: self._win.setProperty("overlayVisible", True))
+        QTimer.singleShot(0, lambda: self._show_if_current(generation))
         self._tick()
         self._tick_timer.start()
         self._log.info("qml.rest.show screen=%s duration_s=%s", self.screen_idx, self._duration)
@@ -104,9 +103,19 @@ class QmlRestOverlay:
 
         self._tick_timer.stop()
         self.rest_started = False
+        self._visibility_generation += 1
+        generation = self._visibility_generation
         self._win.setProperty("overlayVisible", False)
-        QTimer.singleShot(350, lambda: self._win.setVisible(False))
+        QTimer.singleShot(350, lambda: self._hide_if_current(generation))
         self._log.info("qml.rest.hide screen=%s", self.screen_idx)
+
+    def _show_if_current(self, generation: int) -> None:
+        if generation == self._visibility_generation:
+            self._win.setProperty("overlayVisible", True)
+
+    def _hide_if_current(self, generation: int) -> None:
+        if generation == self._visibility_generation:
+            self._win.setVisible(False)
 
     def isVisible(self) -> bool:
         try:
@@ -145,6 +154,8 @@ class QmlRestOverlay:
 
     # ---- 内部 ----
     def _tick(self) -> None:
+        if not self.rest_started:
+            return
         left = self._end_mono - time.monotonic()
         self._win.setProperty("timeText", self._fmt(left))
         if self._end_mono > 0 and left <= 0:
@@ -157,6 +168,8 @@ class QmlRestOverlay:
                     self._log.exception("qml rest on_complete 回调异常 screen=%s", self.screen_idx)
 
     def _handle_action(self, name: str) -> None:
+        if not self.rest_started:
+            return
         self._log.info("qml.rest.action screen=%s name=%s", self.screen_idx, name)
         # 目前 QML 仅发 "snooze"
         if callable(self._on_snooze):

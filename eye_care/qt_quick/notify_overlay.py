@@ -1,14 +1,13 @@
 """QML notify 浮层宿主。
 
-加载 NotifyOverlay.qml，负责：定位（右下角）、Windows Acrylic、淡入淡出、自动隐藏、
-把 QML 的 actionTriggered(name) 转给回调。后端业务（rest/snooze）由回调方接既有
-controller / HTTP 链路，本类不碰业务逻辑——仅是「视图宿主」。
-
-设计成可独立运行（见 preview.py），便于在没有完整事件链时单测观感与桥路。
+加载 NotifyOverlay.qml，管理定位、淡入淡出、显示确认和自动隐藏。
+展示结果和用户操作交给调用方处理。
 """
 from __future__ import annotations
 
 import logging
+import math
+import time
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -19,19 +18,28 @@ class QmlNotifyOverlay:
     """包装 QML notify 浮层窗口。
 
     参数：
-      on_action(name): QML 动作回调，name ∈ {"rest","snooze","dismiss"}。
+      on_action(name): 通知动作，name ∈ {"rest","snooze","dismiss","auto-rest"}。
+      on_presented(): 窗口可绘制且收到非透明帧后回调。
+      on_presentation_failed(): 未能绘制，或自动休息倒计时中断时回调。
       win_effects: 可选，提供 enable_acrylic(hwnd, ...)；None 则跳过亚克力（仍可见，只是无毛玻璃）。
       log: 可选 logger。
     """
 
     WIDTH = 400
     HEIGHT = 160
+    COUNTDOWN_WIDTH = 336
+    COUNTDOWN_HEIGHT = 56
     MARGIN = 24
+    PRESENTATION_TIMEOUT_MS = 3000
+    COUNTDOWN_POLL_MS = 100
+    MAX_COUNTDOWN_POLL_GAP_S = 2.0
 
     def __init__(
         self,
         *,
         on_action: Optional[Callable[[str], None]] = None,
+        on_presented: Optional[Callable[[], None]] = None,
+        on_presentation_failed: Optional[Callable[[], None]] = None,
         win_effects=None,
         log: Optional[logging.Logger] = None,
     ) -> None:
@@ -41,9 +49,16 @@ class QmlNotifyOverlay:
 
         self._log = log or logging.getLogger(__name__)
         self._on_action = on_action
+        self._on_presented = on_presented
+        self._on_presentation_failed = on_presentation_failed
         self._win_effects = win_effects
-        self._acrylic_applied = False
+        self._acrylic_hwnd = 0
         self._visibility_generation = 0
+        self._frame_connection = None
+        self._auto_hide_s = 0
+        self._countdown_s = 0
+        self._countdown_deadline: float | None = None
+        self._last_countdown_poll = 0.0
 
         self._engine = QQmlApplicationEngine()
         self._engine.load(QUrl.fromLocalFile(str(_QML_PATH)))
@@ -58,37 +73,62 @@ class QmlNotifyOverlay:
         self._hide_timer = QTimer()
         self._hide_timer.setSingleShot(True)
         self._hide_timer.timeout.connect(self._on_auto_hide)
+        self._presentation_timer = QTimer()
+        self._presentation_timer.setSingleShot(True)
+        self._presentation_timer.timeout.connect(self._presentation_timed_out)
+        self._countdown_timer = QTimer()
+        self._countdown_timer.setInterval(self.COUNTDOWN_POLL_MS)
+        self._countdown_timer.timeout.connect(self._update_countdown)
+        self._win.visibleChanged.connect(self._on_visibility_changed)
 
     # ---- 对外 API ----
-    def show_notify(self, *, message: str, auto_hide_s: int = 20) -> None:
-        """显示浮层并渐入；auto_hide_s 秒后若未操作则自动以 dismiss 隐藏。"""
+    def show_notify(self, *, message: str, auto_hide_s: int = 20, countdown_s: int = 0) -> None:
+        """绘制确认后开始自动隐藏或自动休息倒计时。"""
+        from PySide6.QtCore import QTimer, Qt
+
+        self._hide_timer.stop()
+        self._stop_countdown()
+        self._stop_presentation_wait()
         self._visibility_generation += 1
         generation = self._visibility_generation
+        self._auto_hide_s = max(0, min(600, int(20 if auto_hide_s is None else auto_hide_s)))
+        self._countdown_s = max(0, int(countdown_s))
+        automatic_rest = self._countdown_s > 0
+        if self._win.property("automaticRest") != automatic_rest:
+            # 切换窗口样式时重建原生窗口，避免把普通气泡的 Acrylic 带到透明倒计时上。
+            self._win.setVisible(False)
+            self._win.destroy()
+            self._acrylic_hwnd = 0
+            self._win.setProperty("acrylicAvailable", False)
+            self._win.setProperty("automaticRest", automatic_rest)
+        self._win.setProperty("countdownSeconds", self._countdown_s)
         try:
             self._place_on_screen(self._target_screen())
         except Exception:
             self._log.debug("qml.notify place_on_screen failed", exc_info=True)
         self._win.setProperty("messageText", str(message or ""))
         self._win.setProperty("cardVisible", False)  # 先归零，保证 Behavior 渐入
+        # frameSwapped 可能来自 Qt 渲染线程，切回 GUI 线程再读窗口状态。
+        self._frame_connection = self._win.frameSwapped.connect(
+            lambda: self._confirm_frame(generation), Qt.ConnectionType.QueuedConnection,
+        )
         self._win.setVisible(True)
-        self._apply_acrylic()
+        if not automatic_rest:
+            self._apply_acrylic()
         # 重新抢占置顶 band：WindowStaysOnTopHint 只保证"在普通窗口之上"，但另一个 topmost
         # 窗口（前台无边框全屏、其它置顶提示）可能排在我们之上→气泡被遮。每次弹出强制把 hwnd
         # 提到 topmost band 顶部，SWP_NOACTIVATE 避免抢焦点打断用户。
         self._raise_topmost()
         # 下一拍再置 true，触发淡入动画
-        from PySide6.QtCore import QTimer
         QTimer.singleShot(0, lambda: self._show_if_current(generation))
-        secs = max(0, min(600, int(20 if auto_hide_s is None else auto_hide_s)))
-        if secs > 0:
-            self._hide_timer.start(secs * 1000)
-        else:
-            self._hide_timer.stop()
-        self._log.info("qml.notify.show auto_hide_s=%s", secs)
+        self._presentation_timer.start(self.PRESENTATION_TIMEOUT_MS)
+        self._log.info("qml.notify.show auto_hide_s=%s countdown_s=%s", self._auto_hide_s, self._countdown_s)
 
     def hide_notify(self, *, reason: str = "dismiss") -> None:
         """渐出后隐藏窗口。"""
         self._hide_timer.stop()
+        self._stop_countdown()
+        self._stop_presentation_wait()
         self._visibility_generation += 1
         generation = self._visibility_generation
         self._win.setProperty("cardVisible", False)
@@ -101,15 +141,78 @@ class QmlNotifyOverlay:
         return self._win
 
     # ---- 内部 ----
+    def _confirm_frame(self, generation: int) -> None:
+        if generation != self._visibility_generation or self._frame_connection is None:
+            return
+        if not (self._win.isExposed() and self._win.property("cardVisible") and self._win.opacity() >= 0.9):
+            return
+        self._stop_presentation_wait()
+        if self._countdown_s > 0:
+            self._last_countdown_poll = time.monotonic()
+            self._countdown_deadline = self._last_countdown_poll + self._countdown_s
+            self._countdown_timer.start()
+        elif self._auto_hide_s > 0:
+            self._hide_timer.start(self._auto_hide_s * 1000)
+        self._log.info("qml.notify.presented auto_hide_s=%s countdown_s=%s", self._auto_hide_s, self._countdown_s)
+        if self._on_presented is not None:
+            self._on_presented()
+
+    def _presentation_timed_out(self) -> None:
+        if self._frame_connection is None:
+            return
+        self._fail_presentation("presentation-timeout")
+
+    def _fail_presentation(self, reason: str) -> None:
+        self._log.warning("qml.notify.presentation_failed reason=%s visible=%s exposed=%s",
+                          reason, self._win.isVisible(), self._win.isExposed())
+        self.hide_notify(reason=reason)
+        if self._on_presentation_failed is not None:
+            self._on_presentation_failed()
+
+    def _update_countdown(self) -> None:
+        deadline = self._countdown_deadline
+        if deadline is None:
+            return
+        now = time.monotonic()
+        if not self._win.isExposed() or now - self._last_countdown_poll > self.MAX_COUNTDOWN_POLL_GAP_S:
+            self._fail_presentation("countdown-interrupted")
+            return
+        self._last_countdown_poll = now
+        if now >= deadline:
+            self._handle_action("auto-rest")
+        else:
+            seconds = math.ceil(deadline - now)
+            if self._win.property("countdownSeconds") != seconds:
+                self._win.setProperty("countdownSeconds", seconds)
+
+    def _stop_countdown(self) -> None:
+        self._countdown_timer.stop()
+        self._countdown_deadline = None
+
+    def _on_visibility_changed(self, visible: bool) -> None:
+        if not visible and self._countdown_deadline is not None:
+            self._fail_presentation("countdown-hidden")
+
+    def _stop_presentation_wait(self) -> None:
+        self._presentation_timer.stop()
+        if self._frame_connection is not None:
+            from PySide6.QtCore import QObject
+
+            QObject.disconnect(self._frame_connection)
+            self._frame_connection = None
+
     def _handle_action(self, name: str) -> None:
         self._hide_timer.stop()
+        self._stop_countdown()
+        generation = self._visibility_generation
         self._log.info("qml.notify.action name=%s", name)
         if callable(self._on_action):
             try:
                 self._on_action(str(name))
             except Exception:
                 self._log.exception("qml notify on_action 回调异常 name=%s", name)
-        self.hide_notify(reason=str(name))
+        if generation == self._visibility_generation:
+            self.hide_notify(reason=str(name))
 
     def _on_auto_hide(self) -> None:
         self._log.info("qml.notify.auto_hide_fire")
@@ -131,10 +234,19 @@ class QmlNotifyOverlay:
         except Exception:
             self._log.debug("qml.notify setScreen failed", exc_info=True)
         geo = screen.availableGeometry()
-        self._win.setWidth(self.WIDTH)
-        self._win.setHeight(self.HEIGHT)
-        self._win.setX(geo.x() + max(0, geo.width() - self.WIDTH - self.MARGIN))
-        self._win.setY(geo.y() + max(0, geo.height() - self.HEIGHT - self.MARGIN))
+        if self._countdown_s > 0:
+            width = min(self.COUNTDOWN_WIDTH, geo.width())
+            height = min(self.COUNTDOWN_HEIGHT, geo.height())
+            x = (geo.width() - width) // 2
+            y = min(max(self.MARGIN, geo.height() * 8 // 100), geo.height() - height)
+        else:
+            width, height = self.WIDTH, self.HEIGHT
+            x = max(0, geo.width() - width - self.MARGIN)
+            y = max(0, geo.height() - height - self.MARGIN)
+        self._win.setWidth(width)
+        self._win.setHeight(height)
+        self._win.setX(geo.x() + x)
+        self._win.setY(geo.y() + y)
 
     @staticmethod
     def _target_screen():
@@ -157,8 +269,11 @@ class QmlNotifyOverlay:
                     ("szDevice", wintypes.WCHAR * 32),
                 ]
 
-            user32 = ctypes.windll.user32
-            hwnd = user32.GetForegroundWindow()
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            get_foreground_window = user32.GetForegroundWindow
+            get_foreground_window.argtypes = []
+            get_foreground_window.restype = wintypes.HWND
+            hwnd = get_foreground_window()
             monitor_from_window = user32.MonitorFromWindow
             monitor_from_window.argtypes = [wintypes.HWND, wintypes.DWORD]
             monitor_from_window.restype = ctypes.c_void_p
@@ -179,13 +294,19 @@ class QmlNotifyOverlay:
         return QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
 
     def _raise_topmost(self) -> None:
-        """把窗口强制提到 topmost band 顶部（不抢焦点）。仅 Windows 生效，失败静默降级。"""
+        """在 Windows 上把窗口提到 topmost band 顶部。"""
+        from PySide6.QtGui import QGuiApplication
+
         try:
             self._win.raise_()
         except Exception:
             pass
+        if QGuiApplication.platformName() != "windows":
+            return
         try:
             import ctypes
+            from ctypes import wintypes
+
             hwnd = int(self._win.winId())
             if not hwnd:
                 return
@@ -194,25 +315,39 @@ class QmlNotifyOverlay:
             SWP_NOMOVE = 0x0002
             SWP_NOACTIVATE = 0x0010
             SWP_SHOWWINDOW = 0x0040
-            ctypes.windll.user32.SetWindowPos(
+            set_window_pos = ctypes.WinDLL("user32", use_last_error=True).SetWindowPos
+            set_window_pos.argtypes = [
+                wintypes.HWND, wintypes.HWND, wintypes.INT, wintypes.INT,
+                wintypes.INT, wintypes.INT, wintypes.UINT,
+            ]
+            set_window_pos.restype = wintypes.BOOL
+            ok = set_window_pos(
                 hwnd, HWND_TOPMOST, 0, 0, 0, 0,
                 SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
             )
+            if not ok:
+                self._log.warning("qml.notify.raise_topmost_failed winerror=%s", ctypes.get_last_error())
         except Exception:
             self._log.debug("qml.notify.raise_topmost 失败", exc_info=True)
 
     def _apply_acrylic(self) -> None:
-        if self._acrylic_applied or self._win_effects is None:
+        if self._win_effects is None:
             return
         try:
             hwnd = int(self._win.winId())
         except Exception:
             hwnd = 0
+        if hwnd == self._acrylic_hwnd and hwnd:
+            return
+        self._win.setProperty("acrylicAvailable", False)
+        self._acrylic_hwnd = 0
         if not hwnd:
             return
         try:
             ok = bool(self._win_effects.enable_acrylic(hwnd, tint_color=0xBB101826, blur=True, where="qml_notify"))
-            self._acrylic_applied = ok
+            if ok:
+                self._acrylic_hwnd = hwnd
+                self._win.setProperty("acrylicAvailable", True)
             self._log.info("qml.notify.acrylic hwnd=%s ok=%s", hwnd, ok)
         except Exception:
             self._log.exception("qml notify acrylic 应用失败 hwnd=%s", hwnd)

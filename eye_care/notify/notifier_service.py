@@ -45,11 +45,8 @@ class NotifierService:
         while not self._stop.is_set():
             try:
                 controller = self._controller_getter() if callable(self._controller_getter) else None
-                extra = None
-                if controller is not None:
-                    _, extra = controller.snapshot_today(mark_prompted=False)
-                if extra:
-                    self._manager.on_snapshot(extra)
+                if controller is not None and controller.cfg.notify_enabled:
+                    self._manager.on_snapshot({"rest": controller.get_rest_status()})
             except Exception:
                 log.exception("notifier service loop crashed")
             self._stop.wait(self._poll_interval_s)

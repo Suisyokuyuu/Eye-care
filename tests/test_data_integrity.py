@@ -105,6 +105,21 @@ class DataIntegrityTests(unittest.TestCase):
         target.close()
         source.close()
 
+    def test_import_refreshes_cached_last_active_time(self):
+        source = self.repo()
+        self.add(source, 5)
+        archive = self.root / "backup.zip"
+        export_all(source.data_dir, archive, repo=source)
+        target = self.repo("target")
+        window = DateRange(self.day, self.day)
+        self.assertIsNone(target.get_app_last_active_utc("editor", window))
+
+        import_all(target.data_dir, archive, target)
+
+        self.assertEqual(target.get_app_last_active_utc("editor", window), self.base)
+        target.close()
+        source.close()
+
     def test_overlapping_backups_merge_once_and_preserve_active_data(self):
         source = self.repo()
         self.add(source, 10)

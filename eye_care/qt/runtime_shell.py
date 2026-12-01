@@ -13,6 +13,7 @@ import sys
 from pathlib import Path
 
 from eye_care.bootstrap.constants import ASSETS_DIR, INSTALL_ROOT, PROJECT_ROOT
+from eye_care.config.models import rest_duration_seconds
 from eye_care.ui.action_contracts import normalize_notify_window_action
 from eye_care.ui.file_dialog import _create_file_dialog_safe
 
@@ -26,6 +27,7 @@ def run_qt_shell(data_dir: Path, no_single: bool, api_port: int = 0, debug_conso
     if debug_console:
         os.environ.setdefault("EYECARE_DEBUG", "1")
 
+    from eye_care.config.models import AUTO_REST_COUNTDOWN_SECONDS
     from eye_care.controller.app_controller import AppController
     from eye_care.diagnostics import diag
     from eye_care.diagnostics.logging_setup import setup_logging
@@ -57,7 +59,7 @@ def run_qt_shell(data_dir: Path, no_single: bool, api_port: int = 0, debug_conso
     services = {"value": None}
     main_window_ref = {"value": None}
     rest_overlays = []
-    rest_pending_show = {"value": False}
+    rest_overlay_mode: str | None = None
     notify_window_ref = {"value": None}
     notification_manager_ref = {"value": None}
     notifier_service_ref = {"value": None}
@@ -67,7 +69,7 @@ def run_qt_shell(data_dir: Path, no_single: bool, api_port: int = 0, debug_conso
     qml_root_ref = {"value": None}  # QML AppShell 根 Window
 
     def _qml_start_rest() -> None:
-        """「立刻休息」：复用 host_bridge.startRest + showRestOverlay。"""
+        """主窗口和托盘使用同一个休息入口。"""
         hb = _qml_refs.get("host_bridge")
         if hb is None:
             log.warning("qt.qml_shell.rest: host_bridge 未就绪")
@@ -75,7 +77,6 @@ def run_qt_shell(data_dir: Path, no_single: bool, api_port: int = 0, debug_conso
         try:
             r = hb.startRest()
             log.info("qt.qml_shell.rest start_result=%s", r)
-            hb.showRestOverlay()
         except Exception:
             log.exception("qt.qml_shell.rest failed")
 
@@ -201,16 +202,7 @@ def run_qt_shell(data_dir: Path, no_single: bool, api_port: int = 0, debug_conso
         app.quit()
 
     def _rest_duration_seconds() -> int:
-        try:
-            cfg = getattr(_controller(), "cfg", None)
-            if cfg is None:
-                return 20
-            unit = getattr(cfg, "reminder_rest_unit", "sec")
-            value = int(getattr(cfg, "reminder_rest_seconds", 20) or 20)
-            raw = max(1, value) * (60 if unit == "min" else 1)
-            return max(5, raw)
-        except Exception:
-            return 20
+        return rest_duration_seconds(getattr(_controller(), "cfg", None))
 
     def _notify_auto_hide_seconds() -> int:
         try:
@@ -269,19 +261,21 @@ def run_qt_shell(data_dir: Path, no_single: bool, api_port: int = 0, debug_conso
             return False
         if verify_session and not is_user_session_interactive():
             return False
-        return NotificationManager.is_current_prompt(prompt_key, controller._get_runtime_extra())
+        return NotificationManager.is_current_prompt(prompt_key, {"rest": controller.get_rest_status()})
 
-    def _show_ready_rest_overlays() -> None:
-        shown = 0
+    def _notify_mode() -> str:
+        return controller.cfg.notify_mode if controller is not None else "popup"
+
+    def _show_rest_overlays() -> None:
+        _ensure_rest_overlays()
+        if not rest_overlays:
+            raise RuntimeError("没有可显示休息遮罩的屏幕")
         duration = _rest_duration_seconds()
         for overlay in rest_overlays:
-            if not getattr(overlay, "rest_ready", False):
-                continue
-            if overlay.rest_started:
-                continue
             overlay.show_overlay(duration_s=duration)
-            shown += 1
-        log.info("qt.rest_overlay_show_ready shown=%s total=%s", shown, len(rest_overlays))
+            if not overlay.isVisible():
+                raise RuntimeError("休息遮罩未显示")
+        log.info("qt.rest_overlays_shown count=%s", len(rest_overlays))
 
     # ───────────────────────── 通知气泡（QML 原生） ─────────────────────────
     class QmlNotifyAdapter:
@@ -292,13 +286,24 @@ def run_qt_shell(data_dir: Path, no_single: bool, api_port: int = 0, debug_conso
             self.notify_visible = False
             self.active_prompt_key = None
             self.active_extra = {}
-            self._overlay = QmlNotifyOverlay(on_action=self._on_action, win_effects=win_effects, log=log)
+            self.active_mode = "popup"
+            self._overlay = QmlNotifyOverlay(
+                on_action=self._on_action,
+                on_presented=self._on_presented,
+                on_presentation_failed=self._on_presentation_failed,
+                win_effects=win_effects,
+                log=log,
+            )
             log.info("qt.qml_notify_overlay_created")
 
         def show_notify(self, *, message: str, extra: dict, prompt_key) -> None:
-            auto_hide_s = _notify_auto_hide_seconds()
+            mode = _notify_mode() if prompt_key is not None else "popup"
+            countdown_s = AUTO_REST_COUNTDOWN_SECONDS if mode == "auto_rest" else 0
+            auto_hide_s = 0 if countdown_s else _notify_auto_hide_seconds()
             try:
-                self._overlay.show_notify(message=message, auto_hide_s=auto_hide_s)
+                self._overlay.show_notify(
+                    message=message, auto_hide_s=auto_hide_s, countdown_s=countdown_s,
+                )
                 if not self._overlay.window.isVisible():
                     raise RuntimeError("通知窗口未显示")
             except Exception:
@@ -310,14 +315,31 @@ def run_qt_shell(data_dir: Path, no_single: bool, api_port: int = 0, debug_conso
                 raise
             self.active_prompt_key = prompt_key
             self.active_extra = extra
+            self.active_mode = mode
             self.notify_visible = True
+            log.info("qt.notify_show_requested prompt_key=%s mode=%s", prompt_key, mode)
+
+        def _on_presented(self) -> None:
+            if not self.notify_visible:
+                return
+            if self.active_mode == "auto_rest" and not self._current_prompt_is_eligible(verify_session=True):
+                self.cancel_notify(reason="inactive-before-countdown")
+                return
+            log.info("qt.notify_presented prompt_key=%s mode=%s", self.active_prompt_key, self.active_mode)
             _play_notify_sound()
-            log.info("qt.notify_task_queued prompt_key=%s show_result=shown auto_hide_s=%s", prompt_key, auto_hide_s)
+
+        def _on_presentation_failed(self) -> None:
+            if self.notify_visible:
+                prompt_key, extra = self.active_prompt_key, self.active_extra
+                self._clear_active()
+                log.warning("qt.notify_presentation_failed prompt_key=%s", prompt_key)
+                _notify_complete(prompt_key, extra, handled=False, retry_delay_s=NOTIFY_RETRY_S)
 
         def _clear_active(self) -> None:
             self.notify_visible = False
             self.active_prompt_key = None
             self.active_extra = {}
+            self.active_mode = "popup"
 
         def cancel_notify(self, *, reason: str) -> None:
             prompt_key, extra = self.active_prompt_key, self.active_extra
@@ -327,9 +349,15 @@ def run_qt_shell(data_dir: Path, no_single: bool, api_port: int = 0, debug_conso
             finally:
                 _notify_complete(prompt_key, extra, handled=False)
 
+        def _current_prompt_is_eligible(self, *, verify_session: bool = False) -> bool:
+            return self.active_mode == _notify_mode() and _prompt_is_eligible(
+                self.active_prompt_key, verify_session=verify_session,
+            )
+
         def cancel_stale_notify(self) -> None:
             if self.active_prompt_key is not None and (
-                not self._overlay.window.isVisible() or not _prompt_is_eligible(self.active_prompt_key)
+                not self._overlay.window.isVisible()
+                or not self._current_prompt_is_eligible(verify_session=self.active_mode == "auto_rest")
             ):
                 self.cancel_notify(reason="inactive")
 
@@ -339,19 +367,23 @@ def run_qt_shell(data_dir: Path, no_single: bool, api_port: int = 0, debug_conso
             # QML 会在回调后自行渐隐。先释放当前浮层的业务状态，以免处理重复点击。
             act = normalize_notify_window_action(name) or str(name or "")
             prompt_key, extra = self.active_prompt_key, self.active_extra
+            mode = self.active_mode
             self._clear_active()
             handled = False
+            retry_delay_s = 0.0
             try:
-                if prompt_key is not None and not _prompt_is_eligible(prompt_key, verify_session=True):
+                if prompt_key is not None and (
+                    mode != _notify_mode() or not _prompt_is_eligible(prompt_key, verify_session=True)
+                ):
                     return
-                if act == "rest":
+                auto_rest = act == "auto-rest" and mode == "auto_rest" and prompt_key is not None
+                if act == "rest" or auto_rest:
+                    retry_delay_s = NOTIFY_RETRY_S if auto_rest else 0.0
                     bridge = qt_bridge_ref.get("value")
                     if bridge is not None:
                         start_result = bridge.startRest()
                         handled = bool((start_result or {}).get("ok"))
-                        if handled:
-                            bridge.showRestOverlay()
-                        else:
+                        if not handled:
                             log.warning("qt.qml_notify_action rest start rejected result=%s", start_result)
                 elif act == "snooze" and prompt_key is not None:
                     controller.rest_snooze()
@@ -362,7 +394,7 @@ def run_qt_shell(data_dir: Path, no_single: bool, api_port: int = 0, debug_conso
             except Exception:
                 log.exception("qt.qml_notify_action failed name=%s", name)
             finally:
-                _notify_complete(prompt_key, extra, handled=handled)
+                _notify_complete(prompt_key, extra, handled=handled, retry_delay_s=0.0 if handled else retry_delay_s)
                 log.info("qt.qml_notify_action name=%s normalized=%s", name, act)
 
     def _ensure_notify_window():
@@ -374,38 +406,39 @@ def run_qt_shell(data_dir: Path, no_single: bool, api_port: int = 0, debug_conso
         return current
 
     # ───────────────────────── 休息全屏遮罩（QML 原生） ─────────────────────────
+    def _hide_rest_overlays() -> None:
+        for overlay in rest_overlays:
+            try:
+                if overlay.isVisible() or overlay.rest_started:
+                    overlay.hide_overlay()
+            except Exception:
+                log.exception("qt hide rest overlay failed")
+
     def _qml_rest_finish(reason: str) -> None:
-        """rest 业务收尾：complete=倒计时到点，snooze=点「跳过本轮」/Esc；随后关全部遮罩 + 释放守卫。"""
-        try:
-            if controller is not None:
+        nonlocal rest_overlay_mode
+        mode, rest_overlay_mode = rest_overlay_mode, None
+        _hide_rest_overlays()
+        if mode is None:
+            return
+        if reason == "complete":
+            _play_rest_end_sound()
+        if mode == "rest" and controller is not None:
+            try:
                 if reason == "complete":
                     controller.rest_complete()
                 else:
                     controller.rest_snooze()
-        except Exception:
-            log.exception("qt.qml_rest_finish business failed reason=%s", reason)
-        rest_pending_show["value"] = False
-        for overlay in rest_overlays:
-            try:
-                if overlay.isVisible() or getattr(overlay, "rest_started", False):
-                    overlay.hide_overlay()
-            except Exception:
-                log.exception("qt.qml_rest_finish hide failed")
-        if controller is not None:
-            try:
+            finally:
                 controller.notify_rest_closed()
-            except Exception:
-                log.exception("qt.qml_rest_finish notify_rest_closed failed")
         log.info("qt.qml_rest_finish reason=%s", reason)
 
     def _on_qml_rest_complete() -> None:
-        _play_rest_end_sound()
         _qml_rest_finish("complete")
 
     def _on_qml_rest_snooze() -> None:
         _qml_rest_finish("snooze")
 
-    def _ensure_rest_overlays(bridge: QObject = None) -> None:
+    def _ensure_rest_overlays() -> None:
         screens = QGuiApplication.screens() or []
         wanted_names = [str(screen.name()) for screen in screens]
         current_names = [str(getattr(overlay, "screen_name", "")) for overlay in rest_overlays]
@@ -414,11 +447,7 @@ def run_qt_shell(data_dir: Path, no_single: bool, api_port: int = 0, debug_conso
                 overlay.sync_geometry()
             return
         # 屏幕拓扑发生变化时重建池；该函数只在准备显示新一轮休息时调用。
-        for overlay in rest_overlays:
-            try:
-                overlay.hide_overlay()
-            except Exception:
-                pass
+        _hide_rest_overlays()
         rest_overlays.clear()
         from ..qt_quick.rest_overlay import QmlRestOverlay
         for idx, screen in enumerate(screens):
@@ -490,28 +519,21 @@ def run_qt_shell(data_dir: Path, no_single: bool, api_port: int = 0, debug_conso
 
         @Slot(result="QVariantMap")
         def startRest(self) -> dict:
+            nonlocal rest_overlay_mode
             log.info("qt.bridge.start_rest")
+            if rest_overlay_mode is not None:
+                return {"ok": False, "code": "rest_already_visible"}
             try:
-                return _services().rest.start_rest(headers={}, remote_addr=None)
+                _show_rest_overlays()
+                result = _services().rest.start_rest(headers={}, remote_addr=None)
+                rest_overlay_mode = "rest"
+                return result
             except Exception as exc:
+                _hide_rest_overlays()
                 if hasattr(exc, 'payload') and isinstance(exc.payload, dict) and exc.payload:
                     return exc.payload
                 log.exception("qt bridge startRest failed")
                 return {"error": str(exc), "code": "bridge_error", "ok": False}
-
-        @Slot(result="QVariantMap")
-        def showRestOverlay(self) -> dict:
-            try:
-                _ensure_rest_overlays(self)
-                rest_pending_show["value"] = True
-                _show_ready_rest_overlays()
-                ready = sum(1 for overlay in rest_overlays if overlay.rest_ready)
-                total = len(rest_overlays)
-                log.info("qt.bridge.show_rest_overlay ready=%s total=%s", ready, total)
-                return {"ok": True, "ready": ready, "total": total}
-            except Exception as exc:
-                log.exception("qt bridge showRestOverlay failed")
-                return {"ok": False, "error": str(exc), "code": "bridge_error"}
 
         @Slot(str, result=bool)
         def setCloseAction(self, action: str) -> bool:
@@ -618,9 +640,8 @@ def run_qt_shell(data_dir: Path, no_single: bool, api_port: int = 0, debug_conso
         def importSettings(self) -> dict:
             log.info("qt.bridge.import_settings")
             try:
-                from dataclasses import asdict, fields
-                from eye_care.config.models import AppConfig
-                from eye_care.config.store import save_config
+                from dataclasses import asdict
+                from eye_care.config.store import normalize_config, save_config
                 ctrl = _controller()
                 path = _create_file_dialog_safe(
                     "open",
@@ -633,20 +654,11 @@ def run_qt_shell(data_dir: Path, no_single: bool, api_port: int = 0, debug_conso
                 data = json.loads(in_path.read_text(encoding="utf-8"))
                 if not isinstance(data, dict):
                     return {"status": "error", "error": "导入的数据格式不正确"}
-                allowed = {f.name for f in fields(AppConfig)}
                 export_excluded = {"sample_interval_s", "debug_enabled"}
-                filtered = {k: v for k, v in data.items() if k in allowed and k not in export_excluded}
-                current = asdict(ctrl.cfg) if hasattr(ctrl, "cfg") else {}
-                merged = {**current, **filtered}
-                merged = {k: merged[k] for k in allowed if k in merged}
-                for key, default in (("app_category_overrides", {}), ("app_display_overrides", {}), ("app_auto_dnd_on_focus", {}), ("blacklist_apps", []), ("site_display_overrides", {})):
-                    if key not in merged:
-                        merged[key] = default
-                    if key == "blacklist_apps" and isinstance(merged[key], list):
-                        merged[key] = [str(x).strip() for x in merged[key] if x]
-                new_cfg = AppConfig(**merged)
+                imported = {key: value for key, value in data.items() if key not in export_excluded}
+                new_cfg = normalize_config({**asdict(ctrl.cfg), **imported})
+                save_config(ctrl.cfg_path, new_cfg)
                 ctrl.cfg = new_cfg
-                save_config(ctrl.cfg_path, ctrl.cfg)
                 ctrl.on_config_updated()
                 if hasattr(ctrl.repo, 'set_category_overrides'):
                     ctrl.repo.set_category_overrides(getattr(new_cfg, 'app_category_overrides', None) or {})
@@ -929,8 +941,7 @@ def run_qt_shell(data_dir: Path, no_single: bool, api_port: int = 0, debug_conso
         log.exception("qt set_debug_post_notify_show failed")
 
     try:
-        notify_enabled = bool(getattr(getattr(controller, "cfg", None), "notify_enabled", True)) if controller is not None else True
-        if notify_enabled and not startup_check:
+        if not startup_check:
             notifier_service_ref["value"].start()
     except Exception:
         log.exception("qt notifier_service start failed")
@@ -1048,12 +1059,15 @@ def run_qt_shell(data_dir: Path, no_single: bool, api_port: int = 0, debug_conso
             @Slot()
             def demoRest(self) -> None:
                 """引导演示：直接显示休息倒计时界面，不通过业务守卫。"""
+                nonlocal rest_overlay_mode
+                if rest_overlay_mode is not None:
+                    return
                 log.info("qt.qml_shell.shellHost.demoRest")
                 try:
-                    _ensure_rest_overlays(self)
-                    rest_pending_show["value"] = True
-                    _show_ready_rest_overlays()
+                    _show_rest_overlays()
+                    rest_overlay_mode = "demo"
                 except Exception:
+                    _hide_rest_overlays()
                     log.exception("qt.qml_shell shellHost.demoRest failed")
         shell_host = _ShellHost()
 
@@ -1124,30 +1138,12 @@ def run_qt_shell(data_dir: Path, no_single: bool, api_port: int = 0, debug_conso
         # 托盘应用：关最后一个窗口（休息覆盖层关闭 / 主窗最小化）不退进程；退出统一走 shellHost/托盘。
         app.setQuitOnLastWindowClosed(False)
 
-        # 通知开关实时联动：设置页改 notify_enabled → 起/停 NotifierService。
-        _qml_refs["notifier_running"] = bool(getattr(getattr(controller, "cfg", None), "notify_enabled", True))
-
         def _reconcile_notifier():
-            try:
-                want = bool(getattr(getattr(controller, "cfg", None), "notify_enabled", True))
-                svc = notifier_service_ref.get("value")
-                if svc is None:
-                    return
-                running = bool(_qml_refs.get("notifier_running"))
-                if want and not running:
-                    svc.start()
-                    _qml_refs["notifier_running"] = True
-                    log.info("qt.qml_shell.notifier started (settings toggle)")
-                elif not want and running:
-                    svc.stop(timeout_s=2.0)
-                    _qml_refs["notifier_running"] = False
-                    notification_manager_ref["value"].reset_runtime_state()
-                    notify_window = notify_window_ref.get("value")
-                    if notify_window is not None:
-                        notify_window.cancel_stale_notify()
-                    log.info("qt.qml_shell.notifier stopped (settings toggle)")
-            except Exception:
-                log.exception("qt.qml_shell.notifier reconcile failed")
+            if controller is None or not controller.cfg.notify_enabled:
+                notification_manager_ref["value"].reset_runtime_state()
+            notify_window = notify_window_ref.get("value")
+            if notify_window is not None:
+                notify_window.cancel_stale_notify()
         try:
             bridges["settingsBridge"].configChanged.connect(_reconcile_notifier)
         except Exception:

@@ -79,7 +79,6 @@ def _controller(*, work_s: int = 0) -> AppController:
     c._rest_prompt_acknowledged = False
     c._is_resting = False
     c._rested_settled = False
-    c._rest_blocked_last = False
     c._rest_block_reason_last = ""
 
     c._debug_notify = False
@@ -154,6 +153,29 @@ class TimingStateTests(unittest.TestCase):
         self.assertEqual(c._cont_work_s, 0)
         self.assertEqual(c._rest_cycle, 1)
         self.assertEqual(len(c.repo.usage), 1)
+
+    def test_manual_rest_skipped_before_due_waits_a_full_interval(self) -> None:
+        c = _controller(work_s=59)
+        c.rest_start()
+        c.rest_snooze()
+        _run_tick(c)
+        _run_tick(c)
+
+        self.assertEqual(c._cont_work_s, 60)
+        self.assertFalse(c.get_rest_status()["should_prompt"])
+        c._cont_work_s = 118
+        _run_tick(c)
+        self.assertTrue(c.get_rest_status()["should_prompt"])
+
+    def test_rest_duration_is_stored_in_seconds_with_minute_display_unit(self) -> None:
+        c = _controller(work_s=30)
+        c.cfg.reminder_rest_seconds = 300
+        c.cfg.reminder_rest_unit = "min"
+
+        _run_tick(c, idle=299)
+        self.assertEqual(c._cont_work_s, 30)
+        _run_tick(c, idle=300)
+        self.assertEqual(c._cont_work_s, 0)
 
     def test_due_game_prompt_is_released_when_auto_dnd_ends(self) -> None:
         c = _controller(work_s=59)

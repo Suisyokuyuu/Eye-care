@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-WINDOW_NOTIFY_ACTIONS = {"rest", "snooze", "auto-close", "dismiss"}
+WINDOW_NOTIFY_ACTIONS = {"rest", "auto-rest", "snooze", "auto-close", "dismiss"}
 
 
 def normalize_notify_window_action(action: str) -> str:

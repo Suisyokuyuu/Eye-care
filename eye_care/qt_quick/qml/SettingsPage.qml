@@ -29,6 +29,8 @@ Item {
     property int  idleThreshold: 60
     property string closeAction: "ask"
     property bool notifyEnabled: true
+    property string notifyMode: "popup"
+    readonly property int autoRestCountdownSeconds: page.bridge?.config?.auto_rest_countdown_seconds ?? 10
     property int  workMinutes: 20
     property int  restDuration: 20        // 显示值（按 restUnit 解释）
     property string restUnit: "sec"
@@ -72,6 +74,7 @@ Item {
         idleThreshold  = Math.max(3, Math.min(300, c.idle_threshold_s || 60));
         closeAction    = c.close_action || "ask";
         notifyEnabled  = c.notify_enabled !== false;
+        notifyMode     = c.notify_mode === "auto_rest" ? "auto_rest" : "popup";
         workMinutes    = Math.max(1, Math.min(600, c.reminder_work_minutes || 20));
         restUnit       = (c.reminder_rest_unit === "min") ? "min" : "sec";
         var rs = c.reminder_rest_seconds || 20;
@@ -100,6 +103,7 @@ Item {
             "idle_threshold_s": idleThreshold,
             "close_action": closeAction,
             "notify_enabled": notifyEnabled,
+            "notify_mode": notifyMode,
             "reminder_work_minutes": workMinutes,
             "reminder_rest_seconds": restSec,
             "reminder_rest_unit": restUnit,
@@ -295,6 +299,21 @@ Item {
                         Layout.fillWidth: true; spacing: 16
                         visible: page.notifyEnabled
 
+                        ColumnLayout {
+                            Layout.fillWidth: true; spacing: 6
+                            FieldLabel { text: "到点后的行为" }
+                            Select {
+                                objectName: "notifyModeSelect"
+                                value: page.notifyMode
+                                model: [ { v: "popup", t: "弹窗提醒" }, { v: "auto_rest", t: "自动休息" } ]
+                                onPicked: page.notifyMode = v
+                            }
+                            HelpText {
+                                visible: page.notifyMode === "auto_rest"
+                                text: "屏幕上方会先倒计时 %1 秒，期间可跳过本轮。".arg(page.autoRestCountdownSeconds)
+                            }
+                        }
+
                         GridLayout {
                             Layout.fillWidth: true
                             columns: 2; columnSpacing: 16; rowSpacing: 6
@@ -325,6 +344,7 @@ Item {
 
                         ColumnLayout {
                             Layout.fillWidth: true; spacing: 6
+                            visible: page.notifyMode === "popup"
                             FieldLabel { text: "通知显示时长" }
                             RowLayout {
                                 spacing: 8

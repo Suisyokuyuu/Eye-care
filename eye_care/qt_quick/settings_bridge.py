@@ -17,9 +17,12 @@ QML 侧通过 contextProperty `settingsBridge` 访问：打开页时读 `setting
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from typing import Callable, Optional
 
 from PySide6.QtCore import QObject, Property, Signal, Slot
+
+from eye_care.config.models import AUTO_REST_COUNTDOWN_SECONDS, normalize_notify_mode
 
 log = logging.getLogger(__name__)
 
@@ -31,6 +34,7 @@ _SETTINGS_KEYS = (
     "idle_threshold_s",
     "close_action",
     "notify_enabled",
+    "notify_mode",
     "reminder_work_minutes",
     "reminder_rest_seconds",
     "reminder_rest_unit",
@@ -74,6 +78,8 @@ def sanitize(payload: dict) -> dict:
     if "close_action" in p:
         ca = str(p["close_action"])
         out["close_action"] = ca if ca in ("ask", "minimize", "quit") else "ask"
+    if "notify_mode" in p:
+        out["notify_mode"] = normalize_notify_mode(p["notify_mode"])
     # 休息间隔（分）1..600
     if "reminder_work_minutes" in p:
         out["reminder_work_minutes"] = _clamp(p["reminder_work_minutes"], 1, 600, 20)
@@ -110,6 +116,8 @@ def cfg_to_dict(cfg) -> dict:
         "idle_threshold_s": int(g("idle_threshold_s", 60) or 60),
         "close_action": str(g("close_action", "ask") or "ask"),
         "notify_enabled": bool(g("notify_enabled", True)),
+        "notify_mode": normalize_notify_mode(g("notify_mode", None)),
+        "auto_rest_countdown_seconds": AUTO_REST_COUNTDOWN_SECONDS,
         "reminder_work_minutes": int(g("reminder_work_minutes", 20) or 20),
         "reminder_rest_seconds": int(g("reminder_rest_seconds", 20) or 20),
         "reminder_rest_unit": str(g("reminder_rest_unit", "sec") or "sec"),
@@ -127,7 +135,7 @@ def cfg_to_dict(cfg) -> dict:
 def build_settings_io(controller, *, persist: bool, log: Optional[logging.Logger] = None):
     """围绕 controller.cfg 造 (loader, saver)。
 
-    persist=True（生产）：saver 写入 cfg → save_config → on_config_updated →（自启项变化时）set_launch_at_login。
+    persist=True（生产）：saver 保存配置，再更新运行中的设置和开机自启状态。
     persist=False（预览）：saver 只 log，不落盘、不动注册表（沙箱）。
     """
     lg = log or logging.getLogger(__name__)
@@ -149,10 +157,10 @@ def build_settings_io(controller, *, persist: bool, log: Optional[logging.Logger
             clean["background_image"] = import_wallpaper(controller.data_dir, clean.pop("background_image_url"))
         launch_changed = ("startup_launch_at_login" in clean
                           and bool(clean["startup_launch_at_login"]) != bool(getattr(cfg, "startup_launch_at_login", False)))
-        for k, v in clean.items():
-            setattr(cfg, k, v)
+        cfg = replace(cfg, **clean)
         from eye_care.config.store import save_config
         save_config(controller.cfg_path, cfg)
+        controller.cfg = cfg
         lg.info("[settings] 已落盘: %s", clean)
         if launch_changed:
             try:

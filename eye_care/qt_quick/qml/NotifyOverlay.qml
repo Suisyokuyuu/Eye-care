@@ -1,15 +1,13 @@
 import QtQuick
 import QtQuick.Window
 
-// 休息提醒浮层（QML 原生版，复刻原 web notify 浮层观感）。
-// - 无边框 / 置顶 / Tool / 透明背景，由 Windows Acrylic（Python 侧 win_effects）透出毛玻璃。
-// - Python 读写 messageText / cardVisible，监听 actionTriggered(name)。
-//   name: "rest"=立刻休息, "snooze"=跳过本轮, "dismiss"=关闭/自动隐藏。
+// 休息提醒浮层。普通气泡支持 Windows Acrylic，自动休息提示只覆盖顶部倒计时横条。
 Window {
     id: win
     width: 400
     height: 160
     flags: Qt.FramelessWindowHint | Qt.Tool | Qt.WindowStaysOnTopHint
+           | (automaticRest ? Qt.WindowDoesNotAcceptFocus : 0)
     color: "transparent"
     visible: false
     // 整窗透明度随 cardVisible 淡入淡出：亚克力暗底也随之消失，避免渐隐时留下黑色残影。
@@ -20,13 +18,77 @@ Window {
     // ---- 与 Python 的契约 ----
     property string messageText: "连续使用时间已达到提醒阈值，建议休息。"
     property bool cardVisible: false
+    property bool acrylicAvailable: false
+    property bool automaticRest: false
+    property int countdownSeconds: 0
     signal actionTriggered(string name)
 
     Rectangle {
-        id: card
+        visible: win.automaticRest
         anchors.fill: parent
-        // 半透明深色，叠在 Acrylic 之上（近似原 tint 0xBB101826）
-        color: "#26101826"
+        color: "#DC101826"
+        border.color: "#28FFFFFF"
+        border.width: 1
+        radius: 15
+
+        Row {
+            anchors.left: parent.left
+            anchors.leftMargin: 16
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: 10
+
+            Rectangle {
+                width: 8
+                height: 8
+                radius: 4
+                color: "#60A5FA"
+                anchors.verticalCenter: parent.verticalCenter
+            }
+
+            Text {
+                text: win.countdownSeconds + " 秒后自动进入休息"
+                color: "#F8FAFC"
+                font.pixelSize: 16
+                font.weight: Font.DemiBold
+                anchors.verticalCenter: parent.verticalCenter
+            }
+        }
+
+        Rectangle {
+            anchors.right: parent.right
+            anchors.rightMargin: 12
+            anchors.verticalCenter: parent.verticalCenter
+            width: skipText.implicitWidth + 22
+            height: 30
+            radius: 10
+            color: skipMouse.containsMouse ? "#25FFFFFF" : "#12FFFFFF"
+            border.color: "#20FFFFFF"
+            border.width: 1
+
+            Text {
+                id: skipText
+                anchors.centerIn: parent
+                text: "跳过本轮"
+                color: "#E5E7EB"
+                font.pixelSize: 13
+            }
+
+            MouseArea {
+                id: skipMouse
+                anchors.fill: parent
+                enabled: win.cardVisible
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: win.actionTriggered("snooze")
+            }
+        }
+    }
+
+    Rectangle {
+        id: card
+        visible: !win.automaticRest
+        anchors.fill: parent
+        color: win.acrylicAvailable ? "#26101826" : "#E6101826"
         opacity: win.cardVisible ? 1.0 : 0.0
         Behavior on opacity { NumberAnimation { duration: 200; easing.type: Easing.OutQuad } }
 

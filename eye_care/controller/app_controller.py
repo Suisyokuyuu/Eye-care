@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from ..config.display_utils import get_display_name as _get_display_name, is_blacklisted as _is_blacklisted
-from ..config.models import AppConfig
+from ..config.models import AppConfig, rest_duration_seconds
 from ..config.store import load_config, save_config
 from ..data.json_wal_repo import JsonWalRepository
 from ..data.repository import UsageDelta, EventRecord, DomainDelta
@@ -122,7 +122,7 @@ class AppController:
         # - 到点只弹一次；关闭、自动消失或“跳过本轮”后，等待一个完整提醒间隔再弹下一轮。
         # - 完成休息/用户离开(Idle)后清零，并重新开始计算提醒周期。
         self._cont_work_s: int = 0
-        self._rest_ack_work_s: int = 0  # 'skip this cycle' anchor
+        self._rest_ack_work_s: int = 0  # work time when the last prompt was acknowledged
         # 休息轮次：每次连续用眼被清零（rest_complete）即 +1。通知去重键带上它，避免计时重置后
         # work_s 重新爬过同一个"桶"被去重逻辑当成重复而吞掉（用户主诉：通知第一次弹、后面不弹）。
         self._rest_cycle: int = 0
@@ -151,7 +151,6 @@ class AppController:
         self._debug_post_notify_show_cb: Optional[Callable[[], None]] = None
 
         # rest blocked 日志降噪：仅状态变化时输出
-        self._rest_blocked_last: bool = False
         self._rest_block_reason_last: str = ""
 
         # Rest 进入守卫（5.5）：立即休息按钮与 /api/rest/start 共用
@@ -546,38 +545,35 @@ class AppController:
         - 跳过不算完成：不清零连续用眼。
         - 从跳过时的连续用眼秒数起，再累计一个完整提醒间隔后进入下一轮。
         """
-        try:
-            threshold_s = int(getattr(self.cfg, "reminder_work_minutes", 20) or 20) * 60
-        except Exception:
-            threshold_s = 20 * 60
-        next_interval_s = max(60, threshold_s)
         with self._lock:
-            # if pressing ESC during overlay, exit resting state
             self._is_resting = False
-            # keep _rest_due as-is (usually True when prompt fired)
-            # 明确记录用户已处理本轮，并从此刻重新累计一个完整提醒间隔。
-            self._rest_notified = True
-            self._rest_snooze_until = 0.0
-            self._rest_next_prompt_work_s = int(self._cont_work_s) + next_interval_s
-            self._rest_prompt_acknowledged = True
+            self._schedule_next_rest_prompt(self._reminder_threshold_seconds())
+            ack_work_s = self._rest_ack_work_s
 
-        self._emit_event(name="rest_snooze", payload={"skip_cycle": True, "ack_work_s": int(self._cont_work_s)})
+        self._emit_event(name="rest_snooze", payload={"skip_cycle": True, "ack_work_s": ack_work_s})
         # [FIX] 补偿进入：rest 结束后若用户仍 idle，补偿进入 auto_idle（但不 rollback）
         self._compensate_auto_idle_on_exit_rest()
 
     def dismiss_rest_prompt(self) -> None:
         """关闭/忽略通知：等待一个完整提醒间隔后再进入下一轮。"""
-        try:
-            threshold_s = int(getattr(self.cfg, "reminder_work_minutes", 20) or 20) * 60
-        except Exception:
-            threshold_s = 20 * 60
-        next_interval_s = max(60, threshold_s)
         with self._lock:
-            self._rest_notified = True
-            self._rest_snooze_until = 0.0
-            self._rest_next_prompt_work_s = int(self._cont_work_s) + next_interval_s
-            self._rest_prompt_acknowledged = True
+            next_interval_s = self._reminder_threshold_seconds()
+            self._schedule_next_rest_prompt(next_interval_s)
         log.info("rest prompt dismissed; next prompt after full interval=%ss", next_interval_s)
+
+    def _reminder_threshold_seconds(self) -> int:
+        try:
+            return max(1, int(getattr(self.cfg, "reminder_work_minutes", 20) or 20)) * 60
+        except (TypeError, ValueError, OverflowError):
+            return 20 * 60
+
+    def _schedule_next_rest_prompt(self, interval_s: int) -> None:
+        """Set the next deadline from the acknowledgement, holding the controller lock."""
+        self._rest_ack_work_s = int(self._cont_work_s)
+        self._rest_notified = True
+        self._rest_snooze_until = 0.0
+        self._rest_next_prompt_work_s = self._rest_ack_work_s + interval_s
+        self._rest_prompt_acknowledged = True
 
     def notify_rest_entered(self) -> None:
         """Rest 已进入（rest_start 成功后调用），守卫锁住「立即休息」。
@@ -654,9 +650,9 @@ class AppController:
 
     def debug_force_rest_due(self) -> None:
         """Dev helper: force prompt conditions (for console testing)."""
-        thr = int(getattr(self.cfg, "reminder_work_minutes", 20) or 20) * 60
         with self._lock:
-            self._cont_work_s = max(0, thr)
+            self._cont_work_s = self._reminder_threshold_seconds()
+            self._rest_ack_work_s = 0
             self._rest_due = True
             self._rest_notified = False
             self._rest_snooze_until = 0.0
@@ -665,9 +661,9 @@ class AppController:
 
     def debug_set_work_s_to_threshold_minus_one(self) -> None:
         """调试：将连续用眼时间设为【休息阈值-1秒】，约 1 秒后会触发休息提醒。"""
-        thr_s = int(getattr(self.cfg, "reminder_work_minutes", 20) or 20) * 60
         with self._lock:
-            self._cont_work_s = max(0, thr_s - 1)
+            self._cont_work_s = self._reminder_threshold_seconds() - 1
+            self._rest_ack_work_s = 0
             self._rest_due = False
             self._rest_notified = False
             self._rest_snooze_until = 0.0
@@ -675,24 +671,18 @@ class AppController:
             self._rest_prompt_acknowledged = False
 
     def on_config_updated(self) -> None:
-        """Called after cfg is changed at runtime.
-
-        Reconcile rest reminder state so increasing the threshold does not keep an old 'due' state.
-        This avoids the situation where user changed reminder_work_minutes but still gets frequent prompts
-        until restart.
-        """
-        try:
-            thr = int(getattr(self.cfg, "reminder_work_minutes", 20) or 20) * 60
-        except Exception:
-            thr = 20 * 60
-
+        """Apply a new reminder interval to the current work or acknowledgement baseline."""
         with self._lock:
-            # If new threshold is larger than current continuous work, clear due/notified/snooze.
-            if thr > 0 and int(self._cont_work_s) < int(thr):
+            threshold_s = self._reminder_threshold_seconds()
+            if self._rest_next_prompt_work_s > 0:
+                self._rest_next_prompt_work_s = self._rest_ack_work_s + threshold_s
+                if self._cont_work_s < self._rest_next_prompt_work_s:
+                    self._rest_notified = True
+                    self._rest_prompt_acknowledged = True
+            elif self._cont_work_s - self._rest_ack_work_s < threshold_s:
                 self._rest_due = False
                 self._rest_notified = False
                 self._rest_snooze_until = 0.0
-                self._rest_next_prompt_work_s = 0
                 self._rest_prompt_acknowledged = False
 
         # 调用通知配置变更回调（如果已注册）
@@ -752,156 +742,93 @@ class AppController:
         except Exception:
             log.exception("emit_event failed: %s", name)
 
-    def _get_runtime_extra(self, mark_prompted: bool = False):
-        """构建当前运行时的 extra 字典（app_paths, rest, state 等），供 snapshot_today / snapshot_for_date 共用。
-
-        mark_prompted=True 时，会在 should_prompt 出现时立刻标记为已提醒，避免被 UI 拉取提前"消费"。
-        """
-        # 确保 app_paths 已加载（超时降级为空字典）
-        self._ensure_app_paths_loaded(timeout=2.0)
+    def get_rest_status(self, mark_prompted: bool = False) -> dict:
+        """Read reminder eligibility without waiting for usage or app-path data."""
         now = time.monotonic()
         with self._lock:
-            app_paths = dict(self._app_paths)
-            debug_notify = bool(self._debug_notify)
-            last_idle = int(self._last_idle_s)
-            last_fg = str(self._last_fg_short)
+            state = self.state
+            last_fg = self._last_fg_short
             work_s = int(self._cont_work_s)
             ack_work_s = int(self._rest_ack_work_s)
-            due = bool(self._rest_due)
-            notified = bool(self._rest_notified)
-            snooze_until = float(self._rest_snooze_until)
-            next_prompt_work_s = int(getattr(self, '_rest_next_prompt_work_s', 0) or 0)
-            prompt_acknowledged = bool(getattr(self, '_rest_prompt_acknowledged', False))
-            rest_cycle = int(getattr(self, '_rest_cycle', 0) or 0)
-            is_resting = bool(self._is_resting)
-            thr_s = int(getattr(self.cfg, "reminder_work_minutes", 20) or 20) * 60
-            elapsed = max(0, int(work_s) - int(ack_work_s))
-
-            # 兜底：若因时序导致 _rest_due 未置位，按阈值重新推导
-            if (not due) and (thr_s > 0) and (elapsed >= thr_s) and (not is_resting):
-                due = True
+            threshold_s = self._reminder_threshold_seconds()
+            elapsed = max(0, work_s - ack_work_s)
+            next_prompt_work_s = self._rest_next_prompt_work_s
+            if elapsed >= threshold_s and not self._is_resting:
                 self._rest_due = True
-
-            if due and notified and ((next_prompt_work_s > 0) and (work_s >= next_prompt_work_s)):
+            if (
+                self._rest_due and self._rest_notified and elapsed >= threshold_s
+                and 0 < next_prompt_work_s <= work_s
+            ):
                 self._rest_notified = False
-                notified = False
                 self._rest_snooze_until = 0.0
                 self._rest_prompt_acknowledged = False
-                prompt_acknowledged = False
 
             should_prompt = False
-            prompt_reason = ""
-            if (
-                due
-                and (not notified)
-                and ((next_prompt_work_s <= 0) or (work_s >= next_prompt_work_s))
-                and (now >= snooze_until)
-                and (not self.state.is_dnd)
-                and (not self.state.is_paused)
-                and (not self.state.force_idle)
-                and (not self.state.auto_idle)
-                and bool(getattr(self.state, "session_interactive", True))
-                and (not is_resting)
-                and bool(last_fg)
-                and (not self.is_blacklisted(last_fg or ""))
-            ):
-                should_prompt = True
-                try:
-                    from ..diagnostics.debug_switch import is_debug_enabled
-                    if is_debug_enabled():
-                        log.info("rest: prompt show work_s=%s thr_s=%s", work_s, thr_s)
-                except Exception as e:
-                    log_exception_summary(log, "DIAG_EXCEPTION", "controller fallback", "degrade_continue", detail=str(e)[:200], reason_code="E_CONTROLLER_FALLBACK")
-                if mark_prompted:
-                    self._rest_notified = True
-                    notified = True
-                    self._rest_next_prompt_work_s = int(work_s) + int(max(60, thr_s))
-                prompt_reason = "连续使用时间已达到提醒阈值，建议休息。"
-                if debug_notify:
-                    log.info(
-                        "debug: rest prompt extra due=%s notified=%s snooze_until=%.0f next_prompt=%s idle_s=%s resting=%s",
-                        due,
-                        notified,
-                        snooze_until,
-                        next_prompt_work_s,
-                        last_idle,
-                        is_resting,
-                    )
-
-            # rest blocked 日志：仅状态变化时输出（blocked↔unblocked 或 blocked 原因变化）
-            blocked = bool(due and (not should_prompt))
-            if blocked:
-                reason = "paused=%s|dnd=%s|resting=%s|snooze=%s|idle=%s" % (
-                    self.state.is_paused,
-                    self.state.is_dnd,
-                    is_resting,
-                    "1" if (float(snooze_until or 0) > now) else "0",
-                    self.state.force_idle or self.state.auto_idle,
+            reason = ""
+            if self._rest_due:
+                blockers = (
+                    (not bool(getattr(self.cfg, "notify_enabled", True)), "disabled"),
+                    (self._rest_notified or elapsed < threshold_s or next_prompt_work_s > work_s, "next_interval"),
+                    (self._rest_snooze_until > now, "snooze"),
+                    (state.is_dnd, f"dnd:{state.dnd_reason or 'unknown'}"),
+                    (state.is_paused, "paused"),
+                    (state.force_idle, "manual_pause"),
+                    (state.auto_idle, "idle"),
+                    (not state.session_interactive, "inactive_session"),
+                    (self._is_resting, "resting"),
+                    (not last_fg, "unknown_foreground"),
+                    (bool(last_fg) and self.is_blacklisted(last_fg), "excluded_app"),
                 )
-                if (blocked != self._rest_blocked_last) or (reason != self._rest_block_reason_last):
+                reason = "|".join(name for blocked, name in blockers if blocked)
+                should_prompt = not reason
+
+            if reason != self._rest_block_reason_last:
+                if reason:
                     log.info(
-                        "debug: rest blocked | reason=%s work_s=%s thr_s=%s paused=%s dnd=%s force_idle=%s auto_idle=%s resting=%s snooze_until=%s",
-                        reason,
-                        work_s,
-                        thr_s,
-                        self.state.is_paused,
-                        self.state.is_dnd,
-                        self.state.force_idle,
-                        self.state.auto_idle,
-                        is_resting,
-                        snooze_until,
+                        "rest blocked reason=%s work_s=%s threshold_s=%s next_prompt_work_s=%s idle_s=%s",
+                        reason, work_s, threshold_s, next_prompt_work_s, self._last_idle_s,
                     )
-                self._rest_blocked_last = True
+                else:
+                    log.info("rest blocker cleared work_s=%s threshold_s=%s due=%s", work_s, threshold_s, self._rest_due)
                 self._rest_block_reason_last = reason
-            else:
-                if self._rest_blocked_last:
-                    log.info("debug: rest unblocked | work_s=%s thr_s=%s", work_s, thr_s)
-                self._rest_blocked_last = False
-                self._rest_block_reason_last = ""
 
-        guard = self.get_rest_start_guard_status()
-        rest = {
-            "work_s": work_s,
-            "ack_work_s": ack_work_s,
-            "elapsed_since_ack_s": elapsed,
-            "threshold_s": thr_s,
-            "cycle": rest_cycle,
-            "due": due,
-            "notified": notified,
-            "prompt_acknowledged": prompt_acknowledged,
-            "snooze_until": snooze_until,
-            "should_prompt": should_prompt,
-            "prompt_reason": prompt_reason,
-            "start_enabled": bool(guard.get("start_enabled", True)),
-            "start_unlock_in_ms": int(guard.get("start_unlock_in_ms", 0)),
-            "start_block_reason": str(guard.get("start_block_reason", "") or ""),
-        }
-        if debug_notify:
-            now_ts = time.monotonic()
-            if now_ts - float(self._debug_last_log_ts or 0.0) >= 5.0:
-                self._debug_last_log_ts = now_ts
+            if self._debug_notify and now - self._debug_last_log_ts >= 5.0:
+                self._debug_last_log_ts = now
                 log.info(
-                    "debug: rest state work_s=%s due=%s notified=%s snooze_until=%.0f next_prompt=%s idle_s=%s paused=%s dnd=%s force_idle=%s resting=%s should_prompt=%s",
-                    work_s,
-                    due,
-                    notified,
-                    snooze_until,
-                    next_prompt_work_s,
-                    last_idle,
-                    bool(self.state.is_paused),
-                    bool(self.state.is_dnd),
-                    bool(self.state.force_idle),
-                    is_resting,
-                    should_prompt,
+                    "debug: rest work_s=%s due=%s next_prompt_work_s=%s should_prompt=%s blocked_reason=%s",
+                    work_s, self._rest_due, next_prompt_work_s, should_prompt, reason,
                 )
-        return {
-            "app_paths": app_paths,
-            "idle_s": last_idle,
-            "fg": last_fg,
-            "state": self.state,
-            "rest": rest,
-            "debug": {"notify": self.is_debug_notify()},
-        }
+            if should_prompt and mark_prompted:
+                self._schedule_next_rest_prompt(threshold_s)
+                ack_work_s, elapsed = work_s, 0
+
+            return {
+                "work_s": work_s,
+                "ack_work_s": ack_work_s,
+                "elapsed_since_ack_s": elapsed,
+                "threshold_s": threshold_s,
+                "cycle": self._rest_cycle,
+                "due": self._rest_due,
+                "notified": self._rest_notified,
+                "prompt_acknowledged": self._rest_prompt_acknowledged,
+                "snooze_until": self._rest_snooze_until,
+                "should_prompt": should_prompt,
+                "prompt_reason": "连续使用时间已达到提醒阈值，建议休息。" if should_prompt else "",
+                **self.get_rest_start_guard_status(),
+            }
+
+    def _get_runtime_extra(self, mark_prompted: bool = False) -> dict:
+        """Build the full runtime snapshot used by the dashboard."""
+        self._ensure_app_paths_loaded(timeout=2.0)
+        with self._lock:
+            return {
+                "app_paths": dict(self._app_paths),
+                "idle_s": self._last_idle_s,
+                "fg": self._last_fg_short,
+                "state": self.state,
+                "rest": self.get_rest_status(mark_prompted=mark_prompted),
+                "debug": {"notify": self._debug_notify},
+            }
 
     def snapshot_today(self, mark_prompted: bool = False):
         vm = self.vm.get_today(local_date_today())
@@ -915,16 +842,8 @@ class AppController:
         return vm, self._get_runtime_extra(mark_prompted=mark_prompted)
 
     def mark_rest_notified(self) -> None:
-        try:
-            threshold_s = int(getattr(self.cfg, "reminder_work_minutes", 20) or 20) * 60
-        except Exception:
-            threshold_s = 20 * 60
-        next_interval_s = max(60, threshold_s)
         with self._lock:
-            self._rest_notified = True
-            self._rest_snooze_until = 0.0
-            self._rest_next_prompt_work_s = int(self._cont_work_s) + next_interval_s
-            self._rest_prompt_acknowledged = True
+            self._schedule_next_rest_prompt(self._reminder_threshold_seconds())
 
     def get_app_paths(self) -> dict[str, str]:
         """获取 app_paths 字典。如果尚未加载完成，会等待最多2秒。
@@ -1104,8 +1023,7 @@ class AppController:
                 delta = max(0.0, now_mono - last_mono)
                 self._tick_mono_last = now_mono
                 idle_th = int(getattr(self.cfg, "idle_threshold_s", 60) or 60)
-                rest_s_cfg = int(getattr(self.cfg, "reminder_rest_seconds", 20) or 20)
-                rested_gap_th = max(idle_th, rest_s_cfg)
+                rested_gap_th = max(idle_th, rest_duration_seconds(self.cfg))
 
                 # 跳过没有连续采样证据的间隙。长到足以休息的间隙还会重置连续用眼。
                 unobserved_rest_gap = delta >= rested_gap_th
@@ -1206,7 +1124,7 @@ class AppController:
                     if sec_add:
                         self.repo.add_usage(UsageDelta(app_short=fg_short, seconds=sec_add, utc_ts=now_utc))
                         self._cont_work_s += sec_add
-                        threshold_s = int(getattr(self.cfg, "reminder_work_minutes", 20) or 20) * 60
+                        threshold_s = self._reminder_threshold_seconds()
                         elapsed = self._cont_work_s - self._rest_ack_work_s
                         if not self._rest_due and threshold_s > 0 and elapsed >= threshold_s:
                             log.info(

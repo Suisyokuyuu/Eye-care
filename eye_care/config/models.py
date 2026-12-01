@@ -2,12 +2,15 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Dict, List
 
+AUTO_REST_COUNTDOWN_SECONDS = 10
+
+
 @dataclass
 class AppConfig:
     sample_interval_s: float = 1.0
     idle_threshold_s: int = 60
     reminder_work_minutes: int = 20
-    # 休息时长（秒）。用于“马上休息/休息界面”倒计时。
+    # 休息时长（秒），与输入时选择的显示单位无关。
     reminder_rest_seconds: int = 20
     # 休息时长单位，仅用于 UI 展示与输入："sec" | "min"
     reminder_rest_unit: str = "sec"
@@ -36,14 +39,12 @@ class AppConfig:
     # 休息倒计时结束时是否播放提示音（仅完成时播放，跳过不播放）
     rest_end_sound_enabled: bool = True
 
-    # 启用休息提醒功能总开关（控制 NotifierService 的启动/停止）
+    # 启用休息提醒功能总开关
     notify_enabled: bool = True
+    # 到达间隔时弹窗提醒，或先倒计时再自动开始休息。
+    notify_mode: str = "popup"
 
-    # Notify 提示音开关：仅控制“通知气泡显示成功时是否播放提示音”
-    # 语义：
-    # - notify_enabled == False 时，本开关不生效（不调度 Notify、不播放声音）
-    # - notify_enabled == True 且 notify_sound_enabled == True：有气泡时播放提示音
-    # - notify_enabled == True 且 notify_sound_enabled == False：仅视觉提醒，不播放提示音
+    # 弹窗提醒或自动休息预告显示时是否播放提示音。
     notify_sound_enabled: bool = True
 
     # 诊断模式：启用硬日志、截图、watchdog、debug console。默认 False。
@@ -88,3 +89,15 @@ class AppConfig:
     notion_sync_on_startup: bool = False
     notion_sync_daily: bool = False
     notion_sync_time: str = "23:00"
+
+
+def normalize_notify_mode(value: object) -> str:
+    return "auto_rest" if value == "auto_rest" else "popup"
+
+
+def rest_duration_seconds(cfg: AppConfig | None) -> int:
+    """Return the configured rest duration in seconds for timers and display."""
+    try:
+        return max(5, int(getattr(cfg, "reminder_rest_seconds", 20) or 20))
+    except (TypeError, ValueError, OverflowError):
+        return 20

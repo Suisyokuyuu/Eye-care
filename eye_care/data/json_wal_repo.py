@@ -1341,6 +1341,7 @@ class JsonWalRepo(Repository):
     def reload_days(self, local_dates: List[str]) -> None:
         with self._lock:
             for d in local_dates:
+                self._invalidate_caches_for_date(d)
                 try:
                     self._load_day_into_cache(d)
                     if self.dir_domains.exists():
