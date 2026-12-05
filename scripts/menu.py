@@ -1,4 +1,4 @@
-"""Chinese menu for local builds and version management."""
+"""Chinese menu for launching the app, local builds and version management."""
 from __future__ import annotations
 
 import argparse
@@ -17,6 +17,15 @@ from scripts.release.portable_release import build_release, build_source, build_
 
 DIST_DIR = PROJECT_ROOT / "dist"
 BUILD_DIR = PROJECT_ROOT / "build"
+
+
+def start_app():
+    subprocess.Popen(
+        [sys.executable, str(PROJECT_ROOT / "main.py")],
+        cwd=PROJECT_ROOT,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    print("已发出源码启动请求。")
 
 
 def clean_builds():
@@ -55,22 +64,25 @@ def interactive():
     while True:
         if sys.stdin.isatty() and sys.stdout.isatty():
             os.system("cls" if os.name == "nt" else "clear")
-        print(f"EyE Care · 本地打包    当前源码版本 {sync_version.read_app_version()}\n")
-        print("1  打包（Windows ZIP 和自动更新源码包）")
-        print("2  修改本地版本号")
-        print("3  清理构建产物")
+        print(f"EyE Care · 本地菜单    当前源码版本 {sync_version.read_app_version()}\n")
+        print("1  直接启动 EyE Care（源码）")
+        print("2  打包（Windows ZIP 和自动更新源码包）")
+        print("3  修改本地版本号")
+        print("4  清理构建产物")
         print("0  退出")
         try:
             choice = input("\n选择：").strip()
             if choice == "0":
                 return
             if choice == "1":
+                start_app()
+            elif choice == "2":
                 current = sync_version.read_app_version()
                 version = input(f"两个包的版本号（回车使用 {current}）：").strip() or current
                 build_release(version)
-            elif choice == "2":
-                change_version(input("新版本号（回车取消）：").strip())
             elif choice == "3":
+                change_version(input("新版本号（回车取消）：").strip())
+            elif choice == "4":
                 clean_builds()
             else:
                 print("请输入菜单中的数字。")
@@ -86,12 +98,14 @@ def interactive():
 
 
 def main():
-    parser = argparse.ArgumentParser(description="EyE Care 本地打包和版本管理")
-    parser.add_argument("action", nargs="?", choices=("package", "bridge", "source", "version", "status", "help"))
+    parser = argparse.ArgumentParser(description="EyE Care 源码启动、本地打包和版本管理")
+    parser.add_argument("action", nargs="?", choices=("start", "package", "bridge", "source", "version", "status", "help"))
     parser.add_argument("version", nargs="?")
     args = parser.parse_args()
     if not args.action:
         return interactive()
+    if args.action == "start":
+        return start_app()
     if args.action == "help":
         return parser.print_help()
     if args.action == "status":

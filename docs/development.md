@@ -1,10 +1,10 @@
 # 开发与发布
 
-在 Windows x64 上安装 Python 3.14，运行 `scripts\dev\install_deps.bat` 安装依赖，然后用 `python main.py` 运行源码。可用 `--data-dir` 指定独立数据目录。
+在 Windows x64 上安装 Python 3.14，运行 `scripts\dev\install_deps.bat` 安装依赖。双击 `menu.bat` 选择 **1 直接启动 EyE Care（源码）**，也可以运行 `menu.bat start`。手动执行 `python main.py` 时，可用 `--data-dir` 指定独立数据目录。
 
 ## 本地打包
 
-运行 `menu.bat`，选 **1 打包（Windows ZIP 和自动更新源码包）**。输入一次版本号，完整 Windows ZIP、它的 SHA-256 校验文件和自动更新源码 ZIP 会生成在同一个 `dist/v版本号/` 目录。重复打同一版本会创建带数字后缀的目录。
+运行 `menu.bat`，选 **2 打包（Windows ZIP 和自动更新源码包）**。输入一次版本号，完整 Windows ZIP、它的 SHA-256 校验文件和自动更新源码 ZIP 会生成在同一个 `dist/v版本号/` 目录。重复打同一版本会创建带数字后缀的目录。
 
 打包窗口会显示每个阶段以及依赖下载的字节进度。PyPI 依赖优先从阿里云镜像下载，失败后尝试官方地址，下载完成后按锁定的 SHA-256 校验。
 

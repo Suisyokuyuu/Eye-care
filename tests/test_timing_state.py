@@ -154,6 +154,21 @@ class TimingStateTests(unittest.TestCase):
         self.assertEqual(c._rest_cycle, 1)
         self.assertEqual(len(c.repo.usage), 1)
 
+    def test_passive_idle_cannot_complete_a_rest_that_was_just_started(self) -> None:
+        c = _controller(work_s=30)
+        settle_passive_rest = c._settle_passive_rest
+
+        def start_rest_before_settling() -> None:
+            c.rest_start()
+            settle_passive_rest()
+
+        with patch.object(c, "_settle_passive_rest", side_effect=start_rest_before_settling):
+            _run_tick(c, idle=60)
+
+        self.assertTrue(c._is_resting)
+        self.assertEqual(c._cont_work_s, 30)
+        self.assertEqual(c._rest_cycle, 0)
+
     def test_manual_rest_skipped_before_due_waits_a_full_interval(self) -> None:
         c = _controller(work_s=59)
         c.rest_start()

@@ -16,7 +16,7 @@ SCENARIO = next((arg.split("=", 1)[1] for arg in sys.argv if arg.startswith("--q
 class AutoRestFlowTests(unittest.TestCase):
     def test_auto_rest_flow(self):
         if not SCENARIO:
-            for scenario in ("start", "skip", "switch-mode", "lock"):
+            for scenario in ("start", "skip", "switch-mode", "lock", "foreground-gap"):
                 with self.subTest(scenario=scenario):
                     result = subprocess.run(
                         [sys.executable, str(Path(__file__).resolve()), f"--qt-case={scenario}"],
@@ -42,6 +42,9 @@ class AutoRestFlowTests(unittest.TestCase):
         controllers, notifications, rest_overlays = [], [], []
         presentations, failures, outcomes = [], [], []
         session_active = True
+        foreground_known = True
+        checked_foreground_gap = False
+        countdown_s = 3 if SCENARIO == "foreground-gap" else 1
 
         class ObservedController(AppController):
             def __init__(self, *args, **kwargs):
@@ -80,6 +83,7 @@ class AutoRestFlowTests(unittest.TestCase):
             return run
 
         def check_presentation():
+            nonlocal foreground_known
             controller, notification = controllers[0], notifications[0]
             self.assertFalse(controller._is_resting)
             presentations.append(notification.countdown_s)
@@ -89,7 +93,7 @@ class AutoRestFlowTests(unittest.TestCase):
                 outcomes.append("popup")
                 app.quit()
                 return
-            self.assertEqual(notification.countdown_s, 1)
+            self.assertEqual(notification.countdown_s, countdown_s)
             if SCENARIO == "skip":
                 notification.window.actionTriggered.emit("snooze")
                 self.assertTrue(controller.get_rest_status()["prompt_acknowledged"])
@@ -105,6 +109,27 @@ class AutoRestFlowTests(unittest.TestCase):
             elif SCENARIO == "lock":
                 QTimer.singleShot(750, lock_session)
                 QTimer.singleShot(1600, guard(check_canceled))
+            elif SCENARIO == "foreground-gap":
+                foreground_known = False
+                check_foreground_sample()
+
+        def get_foreground():
+            return ForegroundInfo(app_short="editor", pid=123) if foreground_known else ForegroundInfo()
+
+        def check_foreground_sample():
+            if controllers[0].get_rest_status()["blocked_reason"] == "unknown_foreground":
+                # The Qt shell rechecks the active countdown every 500 ms.
+                QTimer.singleShot(650, guard(check_foreground_gap))
+            else:
+                QTimer.singleShot(50, guard(check_foreground_sample))
+
+        def check_foreground_gap():
+            nonlocal foreground_known, checked_foreground_gap
+            self.assertEqual(controllers[0].get_rest_status()["blocked_reason"], "unknown_foreground")
+            self.assertTrue(notifications[0].window.property("cardVisible"))
+            self.assertFalse(controllers[0]._is_resting)
+            checked_foreground_gap = True
+            foreground_known = True
 
         def lock_session():
             nonlocal session_active
@@ -118,8 +143,10 @@ class AutoRestFlowTests(unittest.TestCase):
             app.quit()
 
         def check_rest_started():
-            self.assertEqual(SCENARIO, "start")
-            self.assertEqual(presentations, [1])
+            self.assertIn(SCENARIO, ("start", "foreground-gap"))
+            self.assertEqual(presentations, [countdown_s])
+            if SCENARIO == "foreground-gap":
+                self.assertTrue(checked_foreground_gap)
             self.assertTrue(controllers[0]._is_resting)
             self.assertTrue(rest_overlays[0].isVisible())
             outcomes.append("started")
@@ -133,9 +160,9 @@ class AutoRestFlowTests(unittest.TestCase):
                 notify_mode="auto_rest", notify_sound_enabled=False, show_onboarding=False,
             ))
             with (
-                patch("eye_care.config.models.AUTO_REST_COUNTDOWN_SECONDS", 1),
+                patch("eye_care.config.models.AUTO_REST_COUNTDOWN_SECONDS", countdown_s),
                 patch("eye_care.controller.app_controller.AppController", ObservedController),
-                patch("eye_care.controller.app_controller.get_foreground", return_value=ForegroundInfo(app_short="editor", pid=123)),
+                patch("eye_care.controller.app_controller.get_foreground", side_effect=get_foreground),
                 patch("eye_care.controller.app_controller.get_idle_seconds_checked", return_value=0),
                 patch("eye_care.controller.app_controller.is_foreground_fullscreen", return_value=False),
                 patch("eye_care.controller.app_controller.is_user_session_interactive", return_value=True),
@@ -149,7 +176,7 @@ class AutoRestFlowTests(unittest.TestCase):
                     logging.shutdown()
 
         self.assertEqual(failures, [])
-        expected = {"start": "started", "switch-mode": "popup"}.get(SCENARIO, "canceled")
+        expected = {"start": "started", "foreground-gap": "started", "switch-mode": "popup"}.get(SCENARIO, "canceled")
         self.assertEqual(outcomes, [expected])
 
 

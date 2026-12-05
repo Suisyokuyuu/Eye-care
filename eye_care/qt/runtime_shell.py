@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import sys
+import time
 from pathlib import Path
 
 from eye_care.bootstrap.constants import ASSETS_DIR, INSTALL_ROOT, PROJECT_ROOT
@@ -256,12 +257,17 @@ def run_qt_shell(data_dir: Path, no_single: bool, api_port: int = 0, debug_conso
         except Exception:
             log.warning("qt.notify_sound failed", exc_info=True)
 
-    def _prompt_is_eligible(prompt_key, *, verify_session: bool = False) -> bool:
+    def _prompt_is_eligible(
+        prompt_key, *, verify_session: bool = False, allow_unknown_foreground: bool = False,
+    ) -> bool:
         if controller is None or not bool(getattr(controller.cfg, "notify_enabled", True)):
             return False
         if verify_session and not is_user_session_interactive():
             return False
-        return NotificationManager.is_current_prompt(prompt_key, {"rest": controller.get_rest_status()})
+        return NotificationManager.is_current_prompt(
+            prompt_key, {"rest": controller.get_rest_status()},
+            allow_unknown_foreground=allow_unknown_foreground,
+        )
 
     def _notify_mode() -> str:
         return controller.cfg.notify_mode if controller is not None else "popup"
@@ -275,6 +281,9 @@ def run_qt_shell(data_dir: Path, no_single: bool, api_port: int = 0, debug_conso
             overlay.show_overlay(duration_s=duration)
             if not overlay.isVisible():
                 raise RuntimeError("休息遮罩未显示")
+        deadline = time.monotonic() + duration
+        for overlay in rest_overlays:
+            overlay.start_countdown(deadline)
         log.info("qt.rest_overlays_shown count=%s", len(rest_overlays))
 
     # ───────────────────────── 通知气泡（QML 原生） ─────────────────────────
@@ -322,7 +331,7 @@ def run_qt_shell(data_dir: Path, no_single: bool, api_port: int = 0, debug_conso
         def _on_presented(self) -> None:
             if not self.notify_visible:
                 return
-            if self.active_mode == "auto_rest" and not self._current_prompt_is_eligible(verify_session=True):
+            if self.active_mode == "auto_rest" and not self._current_prompt_is_eligible():
                 self.cancel_notify(reason="inactive-before-countdown")
                 return
             log.info("qt.notify_presented prompt_key=%s mode=%s", self.active_prompt_key, self.active_mode)
@@ -349,15 +358,16 @@ def run_qt_shell(data_dir: Path, no_single: bool, api_port: int = 0, debug_conso
             finally:
                 _notify_complete(prompt_key, extra, handled=False)
 
-        def _current_prompt_is_eligible(self, *, verify_session: bool = False) -> bool:
+        def _current_prompt_is_eligible(self) -> bool:
+            auto_rest = self.active_mode == "auto_rest"
             return self.active_mode == _notify_mode() and _prompt_is_eligible(
-                self.active_prompt_key, verify_session=verify_session,
+                self.active_prompt_key, verify_session=auto_rest, allow_unknown_foreground=auto_rest,
             )
 
         def cancel_stale_notify(self) -> None:
             if self.active_prompt_key is not None and (
                 not self._overlay.window.isVisible()
-                or not self._current_prompt_is_eligible(verify_session=self.active_mode == "auto_rest")
+                or not self._current_prompt_is_eligible()
             ):
                 self.cancel_notify(reason="inactive")
 
@@ -373,7 +383,10 @@ def run_qt_shell(data_dir: Path, no_single: bool, api_port: int = 0, debug_conso
             retry_delay_s = 0.0
             try:
                 if prompt_key is not None and (
-                    mode != _notify_mode() or not _prompt_is_eligible(prompt_key, verify_session=True)
+                    mode != _notify_mode() or not _prompt_is_eligible(
+                        prompt_key, verify_session=True,
+                        allow_unknown_foreground=(mode == "auto_rest" and act == "snooze"),
+                    )
                 ):
                     return
                 auto_rest = act == "auto-rest" and mode == "auto_rest" and prompt_key is not None

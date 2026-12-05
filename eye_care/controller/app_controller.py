@@ -538,6 +538,13 @@ class AppController:
         if recheck_idle:
             self._compensate_auto_idle_on_exit_rest()
 
+    def _settle_passive_rest(self) -> None:
+        """Settle idle time without ending an explicit rest just started by the UI."""
+        with self._lock:
+            if not self._is_resting:
+                self.rest_complete(recheck_idle=False)
+                self._rested_settled = True
+
     def rest_snooze(self) -> None:
         """User clicked '跳过/取消本轮休息'.
 
@@ -813,6 +820,7 @@ class AppController:
                 "prompt_acknowledged": self._rest_prompt_acknowledged,
                 "snooze_until": self._rest_snooze_until,
                 "should_prompt": should_prompt,
+                "blocked_reason": reason,
                 "prompt_reason": "连续使用时间已达到提醒阈值，建议休息。" if should_prompt else "",
                 **self.get_rest_start_guard_status(),
             }
@@ -1096,9 +1104,8 @@ class AppController:
 
                     self._reconcile_auto_dnd(auto_app=auto_dnd_app, auto_fullscreen=is_fullscreen)
 
-                if unobserved_rest_gap and not self._is_resting:
-                    self.rest_complete(recheck_idle=False)
-                    self._rested_settled = True
+                if unobserved_rest_gap:
+                    self._settle_passive_rest()
 
                 sec_add = 0
                 with self._lock:
@@ -1165,9 +1172,8 @@ class AppController:
                 if not screen_active and idle >= rested_gap_th and not self._rested_settled:
                     # 手动勿扰保留原有结算语义。锁屏和断开仍会结算。
                     can_settle = self.state.dnd_reason != "manual" or not session_interactive
-                    if can_settle and not (self.state.is_paused or self.state.force_idle or self._is_resting):
-                        self.rest_complete(recheck_idle=False)
-                        self._rested_settled = True
+                    if can_settle and not (self.state.is_paused or self.state.force_idle):
+                        self._settle_passive_rest()
 
                 now = time.monotonic()
 

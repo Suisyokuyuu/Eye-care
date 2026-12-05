@@ -55,7 +55,6 @@ class QmlRestOverlay:
         self._screen = screen
         self._acrylic_applied = False
         self._end_mono = 0.0
-        self._duration = 0
 
         self._engine = QQmlApplicationEngine()
         self._engine.load(QUrl.fromLocalFile(str(_QML_PATH)))
@@ -79,24 +78,26 @@ class QmlRestOverlay:
         self._tick_timer.setInterval(250)
         self._tick_timer.timeout.connect(self._tick)
 
-    # ---- 对外 API（与旧 RestOverlayWindow 同名同义）----
+    # ---- 对外 API ----
     def show_overlay(self, *, duration_s: int) -> None:
+        """准备显示，等待宿主在所有屏幕就绪后启动计时。"""
         from PySide6.QtCore import QTimer
 
         self.sync_geometry()
         self._visibility_generation += 1
         generation = self._visibility_generation
         self.rest_started = True
-        self._duration = max(1, int(duration_s or 20))
-        self._end_mono = time.monotonic() + self._duration
+        duration = max(1, int(duration_s or 20))
         self._win.setProperty("overlayVisible", False)  # 先归零，保证 Behavior 渐入
-        self._win.setProperty("timeText", self._fmt(self._duration))
+        self._win.setProperty("timeText", self._fmt(duration))
         self._win.setVisible(True)
         self._apply_acrylic()
         QTimer.singleShot(0, lambda: self._show_if_current(generation))
-        self._tick()
+        self._log.info("qml.rest.show screen=%s duration_s=%s", self.screen_idx, duration)
+
+    def start_countdown(self, deadline: float) -> None:
+        self._end_mono = deadline
         self._tick_timer.start()
-        self._log.info("qml.rest.show screen=%s duration_s=%s", self.screen_idx, self._duration)
 
     def hide_overlay(self) -> None:
         from PySide6.QtCore import QTimer

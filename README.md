@@ -83,8 +83,8 @@ Notion 同步每日总时长、所有分类的时长、休息次数，以及按�
 
 ## 开发与发布
 
-本地使用 Windows x64 和 Python 3.14，运行 `scripts\dev\install_deps.bat` 安装依赖，再运行 `python main.py`。
+本地使用 Windows x64 和 Python 3.14，运行 `scripts\dev\install_deps.bat` 安装依赖，再双击 `menu.bat` 选择 **1 直接启动 EyE Care（源码）**。
 
-双击根目录的 `menu.bat`，选 **1 打包**，在本地同时生成完整 Windows ZIP、校验文件和自动更新源码包。按菜单提示在 GitHub 手动上传附件。完整流程见[开发与发布说明](docs/development.md)。
+在 `menu.bat` 选择 **2 打包**，在本地同时生成完整 Windows ZIP、校验文件和自动更新源码包。按菜单提示在 GitHub 手动上传附件。完整流程见[开发与发布说明](docs/development.md)。
 
 许可证：[MIT](LICENSE)。

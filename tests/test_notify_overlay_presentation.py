@@ -24,6 +24,7 @@ class NotifyOverlayPresentationTests(unittest.TestCase):
             return
 
         from PySide6.QtGui import QGuiApplication
+        from PySide6.QtQuick import QQuickItem
         from PySide6.QtTest import QTest
         from eye_care.qt_quick.notify_overlay import QmlNotifyOverlay
 
@@ -70,8 +71,11 @@ class NotifyOverlayPresentationTests(unittest.TestCase):
         wait_for_event_count(4)
         self.assertTrue(overlay.window.property("automaticRest"))
         self.assertEqual(overlay.window.property("countdownSeconds"), 1)
-        self.assertEqual(overlay.window.height(), overlay.COUNTDOWN_HEIGHT)
+        self.assertEqual(overlay.window.property("countdownProgress"), 1.0)
+        self.assertEqual(overlay.window.height(), overlay.window.property("countdownSize").height())
         self.assertFalse(overlay._hide_timer.isActive())
+        QTest.qWait(250)
+        self.assertLess(overlay.window.property("countdownProgress"), 1.0)
         wait_for_event_count(5)
         self.assertEqual([name for name, _ in events[-2:]], ["presented", "auto-rest"])
         self.assertGreaterEqual(events[-1][1] - events[-2][1], 0.99)
@@ -83,10 +87,22 @@ class NotifyOverlayPresentationTests(unittest.TestCase):
         self.assertFalse(overlay._countdown_timer.isActive())
 
         overlay.show_notify(message="Skip automatic rest", countdown_s=1)
+        overlay.window.resize(240, 52)
         wait_for_event_count(8)
         from PySide6.QtCore import QPoint, Qt
 
-        QTest.mouseClick(overlay.window, Qt.MouseButton.LeftButton, pos=QPoint(overlay.window.width() - 40, 28))
+        title = next(
+            item for item in overlay.window.findChildren(QQuickItem)
+            if item.property("text") == "即将自动休息"
+        )
+        self.assertGreaterEqual(title.width(), title.implicitWidth())
+        skip_button = QPoint(overlay.window.width() - 40, overlay.window.height() // 2)
+        QTest.mousePress(overlay.window, Qt.MouseButton.LeftButton, pos=skip_button)
+        self.assertTrue(overlay.window.property("skipPressed"))
+        QTest.qWait(1150)
+        self.assertEqual(len(events), 8)
+        self.assertEqual(overlay.window.property("countdownSeconds"), 0)
+        QTest.mouseRelease(overlay.window, Qt.MouseButton.LeftButton, pos=skip_button)
         self.assertEqual(events[-1][0], "snooze")
         self.assertFalse(overlay._countdown_timer.isActive())
 

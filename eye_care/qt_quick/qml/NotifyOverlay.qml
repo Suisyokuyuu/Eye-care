@@ -1,7 +1,7 @@
 import QtQuick
 import QtQuick.Window
 
-// 休息提醒浮层。普通气泡支持 Windows Acrylic，自动休息提示只覆盖顶部倒计时横条。
+// 休息提醒浮层。Windows Acrylic 随整个窗口淡入淡出。
 Window {
     id: win
     width: 400
@@ -10,8 +10,6 @@ Window {
            | (automaticRest ? Qt.WindowDoesNotAcceptFocus : 0)
     color: "transparent"
     visible: false
-    // 整窗透明度随 cardVisible 淡入淡出：亚克力暗底也随之消失，避免渐隐时留下黑色残影。
-    // Python hide_notify 仍在 ~230ms 后 setVisible(false)，> 本动画 200ms，保证淡完再隐藏。
     opacity: cardVisible ? 1.0 : 0.0
     Behavior on opacity { NumberAnimation { duration: 200; easing.type: Easing.OutQuad } }
 
@@ -20,57 +18,86 @@ Window {
     property bool cardVisible: false
     property bool acrylicAvailable: false
     property bool automaticRest: false
+    readonly property size countdownSize: Qt.size(368, 80)
+    readonly property real countdownRadius: 18
     property int countdownSeconds: 0
+    property real countdownProgress: 1.0
+    readonly property bool skipPressed: automaticRest && skipMouse.pressed
+    readonly property real presentationOpacity: Math.min(opacity, automaticRest ? countdownCard.opacity : card.opacity)
     signal actionTriggered(string name)
 
-    Rectangle {
+    Item {
+        id: countdownCard
         visible: win.automaticRest
-        anchors.fill: parent
-        color: "#DC101826"
-        border.color: "#28FFFFFF"
-        border.width: 1
-        radius: 15
+        anchors.centerIn: parent
+        width: win.countdownSize.width
+        height: win.countdownSize.height
+        scale: Math.min(1, win.width / width, win.height / height)
+        opacity: win.cardVisible ? 1.0 : 0.0
+        Behavior on opacity { NumberAnimation { duration: 170; easing.type: Easing.OutQuad } }
 
-        Row {
-            anchors.left: parent.left
-            anchors.leftMargin: 16
-            anchors.verticalCenter: parent.verticalCenter
-            spacing: 10
-
+        Rectangle {
+            anchors.fill: parent
+            radius: win.countdownRadius
+            color: win.acrylicAvailable ? "#66080E1C" : "#F211151E"
             Rectangle {
-                width: 8
-                height: 8
-                radius: 4
-                color: "#60A5FA"
-                anchors.verticalCenter: parent.verticalCenter
-            }
-
-            Text {
-                text: win.countdownSeconds + " 秒后自动进入休息"
-                color: "#F8FAFC"
-                font.pixelSize: 16
-                font.weight: Font.DemiBold
-                anchors.verticalCenter: parent.verticalCenter
+                anchors.fill: parent
+                radius: parent.radius
+                color: "transparent"
+                border.color: "#1AFFFFFF"
+                border.width: 1
             }
         }
 
+        Text {
+            id: countdownText
+            anchors.verticalCenter: skipButton.verticalCenter
+            width: 75
+            x: (countdownTitle.x + countdownTitle.width + skipButton.x - width) / 2
+            text: String(Math.floor(win.countdownSeconds / 60)).padStart(2, "0")
+                  + ":" + String(win.countdownSeconds % 60).padStart(2, "0")
+            horizontalAlignment: Text.AlignHCenter
+            color: "#EBFFFFFF"
+            font.pixelSize: 25
+            font.bold: true
+            font.features: { "tnum": 1 }
+            fontSizeMode: Text.HorizontalFit
+            minimumPixelSize: 14
+        }
+
+        Text {
+            id: countdownTitle
+            anchors.left: parent.left
+            anchors.leftMargin: 20
+            anchors.verticalCenter: skipButton.verticalCenter
+            width: Math.min(implicitWidth, skipButton.x - x - countdownText.width - 20)
+            text: "即将自动休息"
+            color: "#A6FFFFFF"
+            font.pixelSize: 17
+            font.bold: true
+            elide: Text.ElideRight
+        }
+
         Rectangle {
+            id: skipButton
             anchors.right: parent.right
-            anchors.rightMargin: 12
+            anchors.rightMargin: 18
             anchors.verticalCenter: parent.verticalCenter
-            width: skipText.implicitWidth + 22
-            height: 30
-            radius: 10
-            color: skipMouse.containsMouse ? "#25FFFFFF" : "#12FFFFFF"
-            border.color: "#20FFFFFF"
-            border.width: 1
+            anchors.verticalCenterOffset: -5
+            width: skipText.implicitWidth + 36
+            height: 34
+            radius: 12
+            Accessible.role: Accessible.Button
+            Accessible.name: skipText.text
+            color: skipMouse.containsMouse ? "#3A8AE0" : "#2D7DD2"
 
             Text {
                 id: skipText
                 anchors.centerIn: parent
                 text: "跳过本轮"
-                color: "#E5E7EB"
-                font.pixelSize: 13
+                color: "#FFFFFF"
+                font.pixelSize: 14
+                font.bold: true
             }
 
             MouseArea {
@@ -80,6 +107,23 @@ Window {
                 hoverEnabled: true
                 cursorShape: Qt.PointingHandCursor
                 onClicked: win.actionTriggered("snooze")
+            }
+        }
+
+        Rectangle {
+            anchors.left: countdownTitle.left
+            anchors.right: skipButton.right
+            anchors.bottom: parent.bottom
+            anchors.bottomMargin: 13
+            height: 3
+            radius: height / 2
+            color: "#25FFFFFF"
+            Rectangle {
+                visible: width > 0
+                width: parent.width * win.countdownProgress
+                height: parent.height
+                radius: height / 2
+                color: "#A3BCDC"
             }
         }
     }

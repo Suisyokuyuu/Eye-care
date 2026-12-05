@@ -8,6 +8,7 @@ from unittest.mock import patch
 from eye_care.controller.app_controller import AppController, ControllerState
 from eye_care.notify.notification_manager import NOTIFY_RETRY_S, NotificationManager
 from eye_care.qt_quick.notify_overlay import QmlNotifyOverlay
+from eye_care.utils.time_utils import local_date_today
 
 
 def _controller(
@@ -200,6 +201,20 @@ class RestPromptAcknowledgementTests(unittest.TestCase):
         controller._cont_work_s = controller.cfg.reminder_work_minutes * 60
         self.assertTrue(_rest_state(controller)["should_prompt"])
         self.assertFalse(manager.is_current_prompt(key, controller._get_runtime_extra()))
+
+    def test_presented_countdown_allows_just_a_missing_foreground_sample(self) -> None:
+        controller = _controller()
+        key = (local_date_today(), 0, 1)
+        controller._last_fg_short = ""
+
+        snapshot = controller._get_runtime_extra()
+        self.assertEqual(snapshot["rest"]["blocked_reason"], "unknown_foreground")
+        self.assertFalse(NotificationManager.is_current_prompt(key, snapshot))
+        self.assertTrue(NotificationManager.is_current_prompt(key, snapshot, allow_unknown_foreground=True))
+
+        controller.state.is_dnd = True
+        snapshot = controller._get_runtime_extra()
+        self.assertFalse(NotificationManager.is_current_prompt(key, snapshot, allow_unknown_foreground=True))
 
     def test_auto_dismiss_waits_a_full_interval_not_one_minute(self) -> None:
         controller = _controller()

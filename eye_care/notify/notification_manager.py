@@ -110,10 +110,18 @@ class NotificationManager:
             log.exception("rest notification dispatch failed prompt_key=%s", prompt_key)
 
     @staticmethod
-    def is_current_prompt(prompt_key: tuple[str, int, int], current_extra: dict) -> bool:
+    def is_current_prompt(
+        prompt_key: tuple[str, int, int],
+        current_extra: dict,
+        *,
+        allow_unknown_foreground: bool = False,
+    ) -> bool:
         rest = current_extra.get("rest") or {}
+        eligible = rest.get("should_prompt") or (
+            allow_unknown_foreground and rest.get("blocked_reason") == "unknown_foreground"
+        )
         return (
-            bool(rest.get("should_prompt"))
+            bool(eligible)
             and int(rest.get("cycle") or 0) == prompt_key[1]
             and local_date_today() == prompt_key[0]
         )
